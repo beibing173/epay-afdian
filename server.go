@@ -48,6 +48,13 @@ func (s *server) applyConfig(c config) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		indexPage(w)
+	})
 	mux.HandleFunc("/submit.php", s.handleSubmit)
 	mux.HandleFunc("/mapi.php", s.handleMapi)
 	mux.HandleFunc("/api.php", s.handleAPI)
@@ -72,6 +79,7 @@ func (s *server) routes() http.Handler {
 	})
 	s.registerSetup(mux)
 	s.registerAdmin(mux)
+	s.registerMerchant(mux)
 	return s.setupGate(mux)
 }
 

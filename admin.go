@@ -82,7 +82,8 @@ const adminNav = `<div style="margin-bottom:20px;font-size:13px;line-height:2">
 <a href="/admin/">概览</a> · <a href="/admin/merchants">商户</a> · <a href="/admin/orders">订单</a> ·
 <a href="/admin/ledger">余额流水</a> · <a href="/admin/withdrawals">提现</a> ·
 <a href="/admin/refunds">退款登记</a> · <a href="/admin/logs">通知日志</a> ·
-<a href="/admin/settings">全局设置</a> · <a href="/admin/afdian-ping">爱发电连接检查</a> · <a href="/admin/logout">退出</a></div>`
+<a href="/admin/settings">全局设置</a> · <a href="/admin/afdian-ping">爱发电连接检查</a> ·
+<a href="/merchant/login">商户中心</a> · <a href="/admin/logout">退出</a></div>`
 
 func adminPage(w http.ResponseWriter, title, body string) {
 	page(w, title, adminNav+body)
