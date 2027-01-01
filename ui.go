@@ -76,6 +76,8 @@ b,strong{font-weight:650}
  padding:28px;box-shadow:var(--shadow);animation:rise .28s ease both}
 @keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .footer{text-align:center;color:var(--muted);font-size:11.5px;margin-top:20px;opacity:.8}
+.announce{margin-top:16px;padding:14px 16px;border:1px solid var(--border);border-left:3px solid var(--brand);border-radius:10px;background:var(--surface);color:var(--text);font-size:13px;line-height:1.7}
+.announce b{display:block;margin-bottom:4px;font-size:12px;letter-spacing:.04em;color:var(--muted)}
 .wrap{max-width:520px;margin:0 auto;padding:22px 16px 48px}
 .wrap .panel{padding:26px}
 @media(max-width:600px){.shell{padding:16px 12px 40px}.panel{padding:20px;border-radius:16px}h1{font-size:21px}}
@@ -179,6 +181,27 @@ tbody tr:hover{background:var(--surface2)}
 .section:first-of-type{border-top:0;padding-top:0}
 `
 
+// announcementProvider 由 main 在 store 打开后注入，避免 UI 层依赖数据库。
+// 没注入时（比如单元测试直接调 renderPage）返回空，不影响渲染。
+var announcementProvider func() string
+
+func announcementHTML() string {
+	if announcementProvider == nil {
+		return ""
+	}
+	return announcementProvider()
+}
+
+// renderAnnouncement 把管理员填的纯文本公告渲染成页面底部的一块提示。
+func renderAnnouncement(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	return `<div class="announce"><b>公告</b><div>` +
+		strings.ReplaceAll(html.EscapeString(text), "\n", "<br>") + `</div></div>`
+}
+
 // renderPage 输出统一骨架；navHTML 为空时是单页（登录、收银台、安装向导）。
 func renderPage(w http.ResponseWriter, title, navHTML, extraCSS, body string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -190,11 +213,11 @@ func renderPage(w http.ResponseWriter, title, navHTML, extraCSS, body string) {
 <a class="brand" href="/"><span class="logo">◈</span> epay-afdian</a>
 <span class="brand-sub">易支付 · 爱发电收款</span>
 <div class="top-right"><a href="/">首页</a></div></div></header>
-<div class="shell">%s<main class="panel">%s</main>
+<div class="shell">%s<main class="panel">%s</main>%s
 <div class="footer">epay-afdian · 易支付协议兼容 · 爱发电收款透传</div></div>
 <script>(function(){var p=location.pathname;document.querySelectorAll('.nav a').forEach(function(a){
 var h=a.getAttribute('href');if(h===p||(h!=='/'&&h!=='/admin/'&&h!=='/merchant/'&&p.indexOf(h)===0)||(p==='/admin/'&&h==='/admin/')||(p==='/merchant/'&&h==='/merchant/'))a.classList.add('active');});})();</script>
-</body></html>`, html.EscapeString(title), pageCSS+extraCSS, navHTML, body)
+</body></html>`, html.EscapeString(title), pageCSS+extraCSS, navHTML, body, announcementHTML())
 }
 
 func page(w http.ResponseWriter, title, body string) {

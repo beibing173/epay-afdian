@@ -110,8 +110,12 @@ func (s *server) reconcile(ctx context.Context) {
 		if err != nil {
 			s.logCallback("reconcile", "对账查单失败", fmt.Sprintf("第 %d 页：%v", page, err), "", "")
 			slog.Warn("对账查单失败", "page", page, "error", err)
+			if s.reconcileFails.Add(1) == 3 {
+				s.alert("对账连续失败", "爱发电查单接口连续 3 次报错："+err.Error())
+			}
 			return
 		}
+		s.reconcileFails.Store(0)
 		for _, a := range list {
 			if ctx.Err() != nil {
 				return
@@ -123,6 +127,7 @@ func (s *server) reconcile(ctx context.Context) {
 			got, e := parseCents(a.TotalAmount)
 			if e != nil || got != o.PayAmount {
 				s.logCallback("reconcile", "对账金额不匹配", fmt.Sprintf("订单 %s 期望 ¥%s，爱发电 ¥%s", o.OutTradeNo, formatYuan(o.PayAmount), a.TotalAmount), a.TradeNo, "")
+				s.noteSuspect(a, fmt.Sprintf("期望 ¥%s，爱发电 ¥%s", formatYuan(o.PayAmount), a.TotalAmount), "对账金额不匹配")
 				slog.Warn("对账金额不匹配，跳过", "order", o.OutTradeNo)
 				continue
 			}

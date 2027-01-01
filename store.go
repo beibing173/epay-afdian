@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,7 +21,8 @@ var (
 	errExists   = errors.New("order already exists")
 )
 
-var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals", "refunds", "notifylogs", "callbacklogs"}
+var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals", "refunds",
+	"notifylogs", "callbacklogs", "suspects", "webhookevents", "runtimeevents"}
 
 type store struct{ db *bolt.DB }
 
@@ -100,7 +103,8 @@ func (s *store) saveInstallConfig(ic installConfig) error {
 // ---------- 全局设置 ----------
 
 func (s *store) settings() settings {
-	st := settings{GlobalFeeRate: "6", SettleDays: 1}
+	st := settings{GlobalFeeRate: "6", SettleDays: 1, ReconcileMin: 5,
+		AfdianFeeRate: "6", BackupHours: 6, BackupKeep: 7}
 	_ = s.db.View(func(tx *bolt.Tx) error {
 		return getJSON(tx.Bucket([]byte("meta")), "settings", &st)
 	})
@@ -108,6 +112,25 @@ func (s *store) settings() settings {
 		st.GlobalFeeRate = "6"
 	}
 	return st
+}
+
+// ---------- 定时任务时间戳（让改设置不用重启容器） ----------
+
+func (s *store) metaTime(key string) int64 {
+	var v int64
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		if b := tx.Bucket([]byte("meta")).Get([]byte(key)); b != nil {
+			v, _ = strconv.ParseInt(string(b), 10, 64)
+		}
+		return nil
+	})
+	return v
+}
+
+func (s *store) setMetaTime(key string, v int64) {
+	_ = s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("meta")).Put([]byte(key), []byte(strconv.FormatInt(v, 10)))
+	})
 }
 
 func (s *store) saveSettings(st settings) error {
@@ -400,5 +423,191 @@ func (s *store) callbackLogs() []callbackLog {
 		return e
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
+}
+
+// ---------- 疑似订单 ----------
+
+func (s *store) addSuspect(c suspectCase) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return putJSON(tx.Bucket([]byte("suspects")), c.ID, c)
+	})
+}
+
+func (s *store) suspect(id string) (suspectCase, error) {
+	var c suspectCase
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return getJSON(tx.Bucket([]byte("suspects")), id, &c)
+	})
+	return c, err
+}
+
+func (s *store) suspects() []suspectCase {
+	var out []suspectCase
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		var e error
+		out, e = listJSON[suspectCase](tx.Bucket([]byte("suspects")))
+		return e
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
+}
+
+// findSuspect 按爱发电订单号找一条还没处理的疑似订单，避免重复堆积。
+func (s *store) findSuspect(tradeNo string) (suspectCase, bool) {
+	for _, c := range s.suspects() {
+		if c.AfdianTradeNo == tradeNo && c.Status == "pending" {
+			return c, true
+		}
+	}
+	return suspectCase{}, false
+}
+
+// ---------- 原始回调正文（用于重放） ----------
+
+func (s *store) addWebhookEvent(e webhookEvent) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("webhookevents"))
+		if err := putJSON(b, e.ID, e); err != nil {
+			return err
+		}
+		keys := [][]byte{}
+		_ = b.ForEach(func(k, _ []byte) error { keys = append(keys, append([]byte(nil), k...)); return nil })
+		if len(keys) > 50 {
+			sort.Slice(keys, func(i, j int) bool { return string(keys[i]) < string(keys[j]) })
+			for _, k := range keys[:len(keys)-50] {
+				_ = b.Delete(k)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *store) webhookEvent(id string) (webhookEvent, error) {
+	var e webhookEvent
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return getJSON(tx.Bucket([]byte("webhookevents")), id, &e)
+	})
+	return e, err
+}
+
+func (s *store) webhookEvents() []webhookEvent {
+	var out []webhookEvent
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		var e error
+		out, e = listJSON[webhookEvent](tx.Bucket([]byte("webhookevents")))
+		return e
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
+}
+
+// ---------- 运行事件 ----------
+
+func (s *store) addRuntimeEvent(e runtimeEvent) {
+	_ = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("runtimeevents"))
+		if err := putJSON(b, e.ID, e); err != nil {
+			return err
+		}
+		keys := [][]byte{}
+		_ = b.ForEach(func(k, _ []byte) error { keys = append(keys, append([]byte(nil), k...)); return nil })
+		if len(keys) > 200 {
+			sort.Slice(keys, func(i, j int) bool { return string(keys[i]) < string(keys[j]) })
+			for _, k := range keys[:len(keys)-200] {
+				_ = b.Delete(k)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *store) runtimeEvents() []runtimeEvent {
+	var out []runtimeEvent
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		var e error
+		out, e = listJSON[runtimeEvent](tx.Bucket([]byte("runtimeevents")))
+		return e
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
+}
+
+// ---------- 数据库备份 ----------
+
+func (s *store) backupDir() string {
+	return filepath.Join(filepath.Dir(s.db.Path()), "backups")
+}
+
+// backup 用 bolt 的事务快照复制，不锁死正在跑的服务；返回备份文件绝对路径。
+func (s *store) backup(keep int) (string, error) {
+	dir := s.backupDir()
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("epay-%s.db", time.Now().Format("20060102-150405"))
+	tmp := filepath.Join(dir, "."+name+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return "", err
+	}
+	err = s.db.View(func(tx *bolt.Tx) error { return tx.Copy(f) })
+	if e := f.Sync(); err == nil {
+		err = e
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	final := filepath.Join(dir, name)
+	if err = os.Rename(tmp, final); err != nil {
+		return "", err
+	}
+	s.pruneBackups(keep)
+	return final, nil
+}
+
+func (s *store) pruneBackups(keep int) {
+	if keep < 1 {
+		return
+	}
+	entries, err := os.ReadDir(s.backupDir())
+	if err != nil {
+		return
+	}
+	names := []string{}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".db") && strings.HasPrefix(e.Name(), "epay-") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	for _, n := range names {
+		if keep <= 0 {
+			_ = os.Remove(filepath.Join(s.backupDir(), n))
+			continue
+		}
+		keep--
+	}
+}
+
+func (s *store) backups() []string {
+	entries, err := os.ReadDir(s.backupDir())
+	if err != nil {
+		return nil
+	}
+	out := []string{}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".db") && strings.HasPrefix(e.Name(), "epay-") {
+			info, err := e.Info()
+			if err == nil {
+				out = append(out, fmt.Sprintf("%s（%.1f KB）", e.Name(), float64(info.Size())/1024))
+			}
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(out)))
 	return out
 }

@@ -33,6 +33,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.close()
+	announcementProvider = func() string {
+		set := st.settings()
+		if !set.AnnouncementOn {
+			return ""
+		}
+		return renderAnnouncement(set.Announcement)
+	}
 
 	// 已装好就读落库配置；没装过但环境变量给全了，就无人值守跳过向导。
 	ic, installed := st.installConfig()
@@ -72,10 +79,13 @@ func main() {
 			s.notifyDue(c)
 		}
 	})
-	go loop(ctx, 5*time.Minute, func(c context.Context) {
-		if s.installed.Load() {
-			s.reconcile(c)
+	// 30 秒醒一次检查该不该跑，间隔从落库设置读，改设置无需重启容器。
+	go loop(ctx, 30*time.Second, func(c context.Context) {
+		if !s.installed.Load() {
+			return
 		}
+		s.tickReconcile(c)
+		s.tickBackup()
 	})
 
 	srv := &http.Server{Addr: ":" + cfg.Port, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
@@ -87,6 +97,7 @@ func main() {
 	}()
 
 	if installed {
+		go s.bootNotice()
 		slog.Info("易支付兼容服务已启动",
 			"port", cfg.Port, "site_url", cfg.SiteURL,
 			"admin", cfg.SiteURL+"/admin/", "webhook", cfg.SiteURL+"/afdian")
@@ -96,6 +107,7 @@ func main() {
 	}
 	if err = srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		slog.Error("服务异常退出", "error", err)
+		s.alert("服务异常退出", err.Error())
 		os.Exit(1)
 	}
 }

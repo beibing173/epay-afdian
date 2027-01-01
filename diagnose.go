@@ -37,6 +37,8 @@ func (s *server) adminCallbacks(w http.ResponseWriter, r *http.Request) {
 			s.reconcile(ctx)
 			cancel()
 			s.logCallback("reconcile", "手动对账已执行", "已按爱发电 API 全量查单并尝试补单", "", r.RemoteAddr)
+		case "replay":
+			s.replayWebhookAction(r, f.Get("id"))
 		case "force":
 			no := strings.TrimSpace(f.Get("trade_no"))
 			if no != "" {
@@ -116,7 +118,7 @@ func (s *server) adminCallbacks(w http.ResponseWriter, r *http.Request) {
 		{"爱发电通知地址", `<code>` + esc(webhookURL) + `</code>`},
 		{"当前站点地址", `<code>` + esc(site) + `</code>`},
 		{"存活检查", `<code>` + esc(site) + `/healthz</code>`},
-		{"自动对账", "每 5 分钟一次，只处理未支付订单"},
+		{"自动对账", fmt.Sprintf("每 %d 分钟一次，只处理未支付订单；间隔在「全局设置」里改", s.store.settings().reconcileMinutes())},
 	}) + `
 <h2>手动操作</h2>
 <div class="formcard">
@@ -132,6 +134,22 @@ func (s *server) adminCallbacks(w http.ResponseWriter, r *http.Request) {
 <button class="btn compact" type="submit">查爱发电并比对</button></form></div>` + diagHTML + `
 <h2>最近 80 条记录</h2>` +
 		table([]string{"时间", "结果", "订单号", "详情", "来源"}, rows)
+
+	// 原始回调正文留了最近 50 条，爱发电漏推或当时查单失败时可以一键重放。
+	replayRows := [][]string{}
+	for _, ev := range s.store.webhookEvents() {
+		if len(replayRows) >= 20 {
+			break
+		}
+		replayRows = append(replayRows, []string{
+			time.Unix(ev.CreatedAt, 0).Format("01-02 15:04:05"),
+			esc(prefix(ev.Result, 40)), esc(prefix(strings.ReplaceAll(ev.Raw, "\n", " "), 110)), esc(ev.Remote),
+			fmt.Sprintf(`<form method="post"><input type="hidden" name="kind" value="replay"><input type="hidden" name="id" value="%s">
+<button class="btn compact" type="submit">重放</button></form>`, esc(ev.ID)),
+		})
+	}
+	form += `<h2>原始回调与重放</h2><div class="sub">爱发电当时推送失败、或我们这边查单报错时，用「重放」把原始正文重新走一遍；只保留最近 50 条</div>` +
+		table([]string{"时间", "当时结果", "正文片段", "来源", "操作"}, replayRows)
 	adminPage(w, "回调诊断", form)
 }
 

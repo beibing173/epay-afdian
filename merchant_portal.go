@@ -1,6 +1,6 @@
 package main
 
-// 商户自助中心：商户用自己的 pid + 密钥登录，只能看到自己名下的订单、流水、提现和接入信息。
+// 商户自助中心：商户用自己的 pid + 密钥登录，只能看到自己名下的订单、账单和接入信息。
 // 平台管理员的 /admin/ 与这里是两套入口，互不混用。
 
 import (
@@ -20,7 +20,7 @@ const merchantCookie = "epay_merchant"
 func merchantNavHTML() string {
 	return navHTML([][2]string{
 		{"/merchant/", "概览"}, {"/merchant/orders", "我的订单"},
-		{"/merchant/ledger", "余额流水"}, {"/merchant/withdraw", "提现"},
+		{"/merchant/ledger", "账单"},
 		{"/merchant/refund", "退款登记"}, {"/merchant/logs", "通知日志"},
 		{"/merchant/settings", "账户设置"}, {"/merchant/api", "接入信息"},
 		{"/", "首页"}, {"/merchant/logout", "退出"},
@@ -100,7 +100,7 @@ func merchantLoginForm(err string) string {
 	if err != "" {
 		note = `<div class="note">` + html.EscapeString(err) + `</div>`
 	}
-	return `<h1>商户中心</h1><div class="sub">用商户号 PID 和商户密钥登录，查看订单、余额、提现和接入信息</div>` + note +
+	return `<h1>商户中心</h1><div class="sub">用商户号 PID 和商户密钥登录，查看订单、账单和接入信息</div>` + note +
 		`<form method="post" style="font-size:13px;line-height:2.6">
 <label>商户号 PID</label><br><input name="pid" placeholder="例如 1001" ><br>
 <label>商户密钥 KEY</label><br><input name="key" type="password" placeholder="后台建商户时设的密钥" style="margin-bottom:14px"><br>
@@ -116,8 +116,8 @@ func (s *server) merchantRouter(w http.ResponseWriter, r *http.Request, m mercha
 		s.merchantOrders(w, m)
 	case "/ledger":
 		s.merchantLedger(w, m)
-	case "/withdraw":
-		s.merchantWithdraw(w, r, m)
+	case "/withdraw": // 提现已停用，旧书签跳到账单
+		http.Redirect(w, r, "/merchant/ledger", http.StatusFound)
 	case "/refund":
 		s.merchantRefund(w, r, m)
 	case "/logs":
@@ -182,10 +182,11 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 <div class="sub">商户号 <code>%s</code> · <a href="/merchant/api">查看接入信息（PID / 密钥 / 接口地址）</a></div>
 <div class="stats">
 <div class="stat"><div class="k">当前余额</div><div class="v">¥%s</div></div>
-<div class="stat"><div class="k">可提现（D+%d）</div><div class="v">¥%s</div></div>
+<div class="stat"><div class="k">已结算（D+%d）</div><div class="v">¥%s</div></div>
 <div class="stat"><div class="k">订单</div><div class="v">%d <small>笔</small></div></div>
 <div class="stat"><div class="k">已支付</div><div class="v">%d <small>笔</small></div></div>
 </div>
+<div class="note">提现功能已停用：余额只作账单记录，需要结算请与平台管理员线下处理。「已结算」按 D+N 标记，不再代表可申请提现。</div>
 <h2>账户设置</h2>
 <div class="hint"><a href="/merchant/settings">修改备注确认与备注内容 →</a></div>
 %s
@@ -233,58 +234,8 @@ func (s *server) merchantLedger(w http.ResponseWriter, m merchant) {
 			time.Unix(l.CreatedAt, 0).Format("01-02 15:04"),
 			time.Unix(l.AvailableAt, 0).Format("01-02 00:00")})
 	}
-	merchantPage(w, "余额流水", `<h1>余额流水</h1><div class="sub">订单按原额入账，手续费单独记一笔负数流水；次日零点后可提现</div>`+
-		table([]string{"金额", "类型", "关联订单", "说明", "记账时间", "可提时间"}, rows))
-}
-
-func (s *server) merchantWithdraw(w http.ResponseWriter, r *http.Request, m merchant) {
-	msg := ""
-	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
-		f := r.PostForm
-		amount, err := parseCents(strings.TrimSpace(f.Get("amount")))
-		avail, _ := s.store.availableForWithdraw(m.PID, time.Now().Unix())
-		switch {
-		case err != nil || amount <= 0:
-			msg = `<div class="badbox">金额填得不对，请填数字（元），例如 100.00。</div>`
-		case amount > avail:
-			msg = fmt.Sprintf(`<div class="badbox">超过可提现余额 ¥%s；未满 D+%d 的入账还不能提。</div>`, formatYuan(avail), s.store.settings().settleDays())
-		case strings.TrimSpace(f.Get("pay_account")) == "":
-			msg = `<div class="badbox">收款账号不能为空，不然平台没法给你打款。</div>`
-		default:
-			_ = s.store.addWithdrawal(withdrawal{
-				ID: newID(), PID: m.PID, Amount: amount,
-				PayMethod: strings.TrimSpace(f.Get("pay_method")), PayAccount: strings.TrimSpace(f.Get("pay_account")),
-				Note: strings.TrimSpace(f.Get("note")), Status: "pending", CreatedAt: time.Now().Unix(),
-			})
-			msg = `<div class="okbox">申请已提交，等平台人工打款。管理员处理后状态会变成「已打款」。</div>`
-		}
-	}
-	avail, _ := s.store.availableForWithdraw(m.PID, time.Now().Unix())
-	bal, _ := s.store.balanceOf(m.PID)
-	ws, _ := s.store.withdrawals()
-	rows := [][]string{}
-	for _, w := range ws {
-		if w.PID != m.PID {
-			continue
-		}
-		st := map[string]string{"pending": "待处理", "paid": "已打款", "rejected": "已驳回"}[w.Status]
-		rows = append(rows, []string{"¥" + formatYuan(w.Amount), esc(w.PayMethod), esc(w.PayAccount), esc(w.Note), st,
-			time.Unix(w.CreatedAt, 0).Format("01-02 15:04")})
-	}
-	form := fmt.Sprintf(`<h1>提现</h1><div class="sub">D+%d（入账后第 %d 天零点后可提）、不限金额、平台人工打款</div>
-<div class="note">当前余额 ¥%s ｜ 可提现 <b>¥%s</b></div>%s
-<form method="post" class="formcard">
-金额（元）<input name="amount" placeholder="100.00"><br>
-收款方式 <input name="pay_method" placeholder="支付宝 / 微信 / 银行卡">
-收款账号 <input name="pay_account"><br>
-备注 <input name="note" size="40">
-<button class="btn compact" type="submit">申请提现</button></form>
-<h2>我的申请</h2>
-%s`, s.store.settings().settleDays(), s.store.settings().settleDays(),
-		formatYuan(bal), formatYuan(avail), msg,
-		table([]string{"金额", "收款方式", "收款账号", "备注", "状态", "申请时间"}, rows))
-	merchantPage(w, "提现", form)
+	merchantPage(w, "账单", `<h1>账单</h1><div class="sub">订单按原额入账，手续费单独记一笔负数流水；提现功能已停用，本页仅供核对</div>`+
+		table([]string{"金额", "类型", "关联订单", "说明", "记账时间", "结算标记"}, rows))
 }
 
 func (s *server) merchantRefund(w http.ResponseWriter, r *http.Request, m merchant) {
@@ -418,7 +369,7 @@ func (s *server) merchantSettings(w http.ResponseWriter, r *http.Request, m merc
 <button class="btn compact" type="submit">保存</button></form>
 <h2>效果预览</h2>
 <div class="note">买家在收银台会看到：<br><span class="code">%s</span></div>
-<div class="note">当前结算周期：D+%d（入账后第 %d 天零点可提现），由平台在「全局设置」里调整，商户不能自己改。</div>`,
+<div class="note">当前结算标记：D+%d（入账后第 %d 天零点记为已结算），由平台在「全局设置」里调整；提现功能已停用，这只是账单标记。</div>`,
 		msg, checked, esc(m.RemarkTemplate), esc(remarkText(m.RemarkTemplate, sample, shop)), days, days)
 	merchantPage(w, "账户设置", body)
 }
@@ -429,9 +380,9 @@ func indexPage(w http.ResponseWriter) {
 <h1>支付服务</h1><div class="sub">易支付协议兼容 · 爱发电收款透传</div></div>
 <div class="entry-grid">
 <a class="entry" href="/merchant/login"><span class="entry-ico">▤</span><b>商户中心</b>
-<span>查订单 · 看余额 · 申请提现 · 接入信息</span><em>PID + 商户密钥 →</em></a>
+<span>查订单 · 看账单 · 备注设置 · 接入信息</span><em>PID + 商户密钥 →</em></a>
 <a class="entry" href="/admin/login"><span class="entry-ico">⚙</span><b>平台管理后台</b>
-<span>管理商户 · 订单 · 提现 · 全局设置</span><em>后台密码 →</em></a>
+<span>管理商户 · 订单 · 账单 · 全局设置</span><em>后台密码 →</em></a>
 </div>
 <div class="hint">商户程序对接时，「易支付接口地址」填本服务的站点根地址（不带 /submit.php）。</div>`)
 }
