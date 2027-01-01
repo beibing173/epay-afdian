@@ -40,7 +40,8 @@ func renderCashier(w http.ResponseWriter, s *server, o order) {
 <div class="tip">核对无误后点下面的按钮，会跳转到爱发电完成付款</div></div>`, formatYuan(o.PayAmount))
 	if o.RemarkNeed {
 		fmt.Fprintf(&b, `<div class="note">付款时请把下面这一行<b>原样填到备注里</b>，不要改动，不然钱到不了账：
-<span class="code">%s</span></div>`, html.EscapeString(o.RemarkExpect))
+<span class="code" id="remarkText">%s</span>
+<button class="btn compact ghost" type="button" onclick="navigator.clipboard.writeText(document.getElementById('remarkText').textContent).then(function(){this.textContent='已复制'}.bind(this))">复制备注</button></div>`, html.EscapeString(o.RemarkExpect))
 	}
 	fmt.Fprintf(&b, `<a class="btn block" href="/pay/go?order_no=%s">去付款 →</a>`, url.QueryEscape(o.TradeNo))
 	fmt.Fprintf(&b, `<div class="status" id="st">付款完成后，这个页面会自动带你回到商家</div>`)

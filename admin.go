@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -163,11 +164,12 @@ func (s *server) adminHome(w http.ResponseWriter) {
 <div class="stat"><div class="k">订单 / 已支付</div><div class="v">%d <small>/ %d</small></div></div>
 <div class="stat"><div class="k">待处理提现</div><div class="v">%d <small>笔</small></div></div>
 <div class="stat"><div class="k">全局默认手续费</div><div class="v">%s<small>%%</small></div></div>
+<div class="stat"><div class="k">结算天数</div><div class="v">D+%d</div></div>
 </div>
 <h2>收款账号</h2>
 <div class="rows"><div class="row"><span class="label">爱发电 user_id</span><span><code>%s</code></span></div></div>
 <div class="note">提现为人工处理：钱在爱发电账号里，后台只记账和登记，不会自动打款。</div>`,
-		len(ms), len(os), paid, pendingW, esc(st.GlobalFeeRate), esc(s.getConfig().AfdianUserID)))
+		len(ms), len(os), paid, pendingW, esc(st.GlobalFeeRate), st.settleDays(), esc(s.getConfig().AfdianUserID)))
 }
 
 func (s *server) adminMerchants(w http.ResponseWriter, r *http.Request) {
@@ -188,11 +190,32 @@ func (s *server) adminMerchants(w http.ResponseWriter, r *http.Request) {
 			_ = s.store.saveMerchant(merchant{
 				PID: pid, Key: key, Name: f.Get("name"),
 				FeeRate: strings.TrimSpace(f.Get("fee_rate")), FeeMode: f.Get("fee_mode"),
-				RemarkRequired: f.Get("remark_required") == "on", Status: status, CreatedAt: created,
+				RemarkRequired: f.Get("remark_required") == "on",
+				RemarkTemplate: normalizeRemarkTemplate(f.Get("remark_template")),
+				Status:         status, CreatedAt: created,
 			})
 		}
 		http.Redirect(w, r, "/admin/merchants", http.StatusFound)
 		return
+	}
+	// 点表格里的「编辑」会把现有值回填到表单，避免改一个字段要重填整张表
+	em := merchant{Status: 1, FeeMode: feeModeUser}
+	if pid := strings.TrimSpace(r.URL.Query().Get("edit")); pid != "" {
+		if m, err := s.store.merchant(pid); err == nil {
+			em = m
+		}
+	}
+	checked := func(v bool) string {
+		if v {
+			return " checked"
+		}
+		return ""
+	}
+	selected := func(v string) string {
+		if em.FeeMode == v {
+			return " selected"
+		}
+		return ""
 	}
 	ms, _ := s.store.merchants()
 	rows := [][]string{}
@@ -204,20 +227,31 @@ func (s *server) adminMerchants(w http.ResponseWriter, r *http.Request) {
 		if m.mode() == feeModeMerchant {
 			mode = "商户承担（结算扣减）"
 		}
+		tpl := m.RemarkTemplate
+		if tpl == "" {
+			tpl = "（默认）" + defaultRemarkTemplate
+		}
 		rows = append(rows, []string{esc(m.PID), esc(m.Name), esc(m.Key), esc(rate) + "%", esc(mode),
-			map[bool]string{true: "开", false: "关"}[m.RemarkRequired],
+			map[bool]string{true: "开", false: "关"}[m.RemarkRequired], esc(tpl),
 			map[int]string{1: "启用", 0: "停用"}[m.Status],
-			"¥" + formatYuan(bal), "¥" + formatYuan(avail)})
+			"¥" + formatYuan(bal), "¥" + formatYuan(avail),
+			fmt.Sprintf(`<a class="btn compact" href="/admin/merchants?edit=%s">编辑</a>`, url.QueryEscape(m.PID))})
 	}
-	form := `<h1>商户</h1><div class="sub">新增或编辑：填同一个商户 ID 就是修改</div>
+	form := fmt.Sprintf(`<h1>商户</h1><div class="sub">新增或编辑：填同一个商户 ID 就是修改；点下面表格的「编辑」可回填现有值</div>
 <form method="post" class="formcard">
-商户 ID <input name="pid" required> 密钥 <input name="key" required> 名称 <input name="name"><br>
-费率% <input name="fee_rate" placeholder="留空跟随全局"> 
-承担方式 <select name="fee_mode"><option value="user">用户承担（加价）</option><option value="merchant">商户承担（结算扣减）</option></select><br>
-<label><input type="checkbox" name="status" checked> 启用</label>
-<label><input type="checkbox" name="remark_required"> 开启订单备注确认</label>
-<button class="btn compact" type="submit" style="margin-top:10px">保存</button></form>`
-	adminPage(w, "商户", form+table([]string{"商户ID", "名称", "密钥", "费率", "承担方式", "备注确认", "状态", "余额", "可提现"}, rows))
+商户 ID <input name="pid" value="%s" required> 密钥 <input name="key" value="%s" required> 名称 <input name="name" value="%s"><br>
+费率%% <input name="fee_rate" value="%s" placeholder="留空跟随全局">
+承担方式 <select name="fee_mode"><option value="user"%s>用户承担（加价）</option><option value="merchant"%s>商户承担（结算扣减）</option></select><br>
+备注内容模板 <input name="remark_template" value="%s" size="46" placeholder="留空用默认"><br>
+<div class="sub" style="margin:0 0 8px">可用变量：{out_trade_no} {trade_no} {money} {pay_amount} {shop}；最多 200 字。开启备注确认后，收银台会把渲染结果整行显示给买家，让他原样填进爱发电订单备注。</div>
+<label><input type="checkbox" name="status" style="width:auto;min-width:0;margin:0"%s> 启用</label>
+<label><input type="checkbox" name="remark_required" style="width:auto;min-width:0;margin:0"%s> 开启订单备注确认</label>
+<button class="btn compact" type="submit" style="margin-top:10px">保存</button>
+<a class="btn compact ghost" href="/admin/merchants" style="margin-top:10px">清空表单</a></form>`,
+		esc(em.PID), esc(em.Key), esc(em.Name), esc(em.FeeRate),
+		selected(feeModeUser), selected(feeModeMerchant), esc(em.RemarkTemplate),
+		checked(em.Status == 1), checked(em.RemarkRequired))
+	adminPage(w, "商户", form+table([]string{"商户ID", "名称", "密钥", "费率", "承担方式", "备注确认", "备注模板", "状态", "余额", "可提现", "操作"}, rows))
 }
 
 func (s *server) adminOrders(w http.ResponseWriter) {
@@ -249,7 +283,7 @@ func (s *server) adminLedger(w http.ResponseWriter) {
 		rows = append(rows, []string{esc(l.PID), esc(l.OrderNo), esc(l.Kind), "¥" + formatYuan(l.Amount),
 			esc(l.Note), time.Unix(l.AvailableAt, 0).Format("01-02 15:04") + " 后可提"})
 	}
-	adminPage(w, "余额流水", `<h1>余额流水</h1><div class="sub">订单记原额，商户承担模式再单独记一条手续费扣减；D+1 后可提现</div>`+
+	adminPage(w, "余额流水", fmt.Sprintf(`<h1>余额流水</h1><div class="sub">订单记原额，商户承担模式再单独记一条手续费扣减；D+%d 后可提现</div>`, s.store.settings().settleDays())+
 		table([]string{"商户", "订单号", "类型", "金额", "说明", "可提时间"}, rows))
 }
 
@@ -299,8 +333,9 @@ func (s *server) adminWithdrawals(w http.ResponseWriter, r *http.Request) {
 		avail, _ := s.store.availableForWithdraw(m.PID, time.Now().Unix())
 		opts += fmt.Sprintf(`<option value="%s">%s（可提 ¥%s）</option>`, esc(m.PID), esc(m.Name), formatYuan(avail))
 	}
-	form := `<h1>提现</h1><div class="sub">D+1（次日零点后可提）、不限金额、人工打款</div>
-<form method="post" class="formcard">
+	days := s.store.settings().settleDays()
+	form := fmt.Sprintf(`<h1>提现</h1><div class="sub">D+%d（入账后第 %d 天零点后可提）、不限金额、人工打款</div>
+<form method="post" class="formcard">`, days, days) + `
 <input type="hidden" name="kind" value="new">
 商户 <select name="pid">` + opts + `</select> 金额（元）<input name="amount" placeholder="100.00"><br>
 收款方式 <input name="pay_method" placeholder="支付宝 / 微信 / 银行卡">
@@ -369,14 +404,21 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
 		rate := strings.TrimSpace(r.PostForm.Get("global_fee_rate"))
-		if _, err := parseRate(rate); err == nil {
-			_ = s.store.saveSettings(settings{
-				GlobalFeeRate: rate,
-				DirectJump:    r.PostForm.Get("direct_jump") != "",
-			})
-			msg = "已保存"
-		} else {
-			msg = "费率不合法：" + err.Error()
+		days, derr := strconv.Atoi(strings.TrimSpace(r.PostForm.Get("settle_days")))
+		switch {
+		case derr != nil || days < 1 || days > maxSettleDays:
+			msg = "结算天数必须是 1~" + strconv.Itoa(maxSettleDays) + " 的整数"
+		default:
+			if _, err := parseRate(rate); err == nil {
+				_ = s.store.saveSettings(settings{
+					GlobalFeeRate: rate,
+					SettleDays:    days,
+					DirectJump:    r.PostForm.Get("direct_jump") != "",
+				})
+				msg = "已保存"
+			} else {
+				msg = "费率不合法：" + err.Error()
+			}
 		}
 	}
 	st := s.store.settings()
@@ -390,12 +432,14 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 	adminPage(w, "全局设置", fmt.Sprintf(`<h1>全局设置</h1><div class="sub">商户没单独填费率时，用这里的默认值</div>%s
 <form method="post" class="formcard">全局默认手续费（%%）
 <input name="global_fee_rate" value="%s">
+结算天数 D+<input name="settle_days" type="number" min="1" max="%d" value="%d" style="width:90px">
 <button class="btn compact" type="submit">保存</button>
+<div class="sub" style="margin:0 0 10px">结算天数 1~%d：入账后第 N 天的零点（东八区）才可提现，默认 1 即 D+1；改这个值只影响之后新入账的订单。</div>
 <div class="note" style="margin-top:14px">
 <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
 <input type="checkbox" name="direct_jump" value="1" style="width:auto;min-width:0;margin:0"%s> 下单后直接跳爱发电付款页（跳过金额确认页）</label>
 <div class="sub" style="margin-top:6px">默认关闭：商店会先自动打开本平台的金额确认页，点「去付款」再到爱发电，付完会自动带回商家页面。开启后连确认页也跳过、直接到爱发电，但付款后不会自动跳回商家（发货不受影响，异步通知照常）。</div>
 </div></form>
 <div class="note">站点地址、爱发电收款账号、API Token、后台密码由首次启动的安装引导写入数据卷，这里改不了；要重装就清空数据卷里的数据库再启动。</div>`,
-		msg, esc(st.GlobalFeeRate), checked))
+		msg, esc(st.GlobalFeeRate), maxSettleDays, st.settleDays(), maxSettleDays, checked))
 }

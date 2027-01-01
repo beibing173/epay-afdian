@@ -100,7 +100,7 @@ func (s *store) saveInstallConfig(ic installConfig) error {
 // ---------- 全局设置 ----------
 
 func (s *store) settings() settings {
-	st := settings{GlobalFeeRate: "6"}
+	st := settings{GlobalFeeRate: "6", SettleDays: 1}
 	_ = s.db.View(func(tx *bolt.Tx) error {
 		return getJSON(tx.Bucket([]byte("meta")), "settings", &st)
 	})
@@ -316,7 +316,7 @@ func (s *store) notifyLogs() ([]notifyLog, error) {
 	return out, err
 }
 
-// balanceOf 返回商户账上净额（含未到 D+1 的部分）。
+// balanceOf 返回商户账上净额（含未到 D+N 的部分）。
 func (s *store) balanceOf(pid string) (int64, error) {
 	ls, err := s.ledger(pid)
 	if err != nil {
@@ -338,7 +338,7 @@ func (s *store) balanceOf(pid string) (int64, error) {
 	return total, nil
 }
 
-// availableForWithdraw 只统计已过 D+1 的入账，扣掉提现占用。
+// availableForWithdraw 只统计已过 D+N 的入账，扣掉提现占用。
 func (s *store) availableForWithdraw(pid string, now int64) (int64, error) {
 	ls, err := s.ledger(pid)
 	if err != nil {
@@ -362,12 +362,15 @@ func (s *store) availableForWithdraw(pid string, now int64) (int64, error) {
 	return total, nil
 }
 
-// d1At 返回 paid_at 所属日期的次日零点（东八区）。
-func d1At(paidAt int64) int64 {
+// dNAt 返回 paid_at 所属日期之后第 n 天的零点（东八区），n=1 即原来的 D+1。
+func dNAt(paidAt int64, n int) int64 {
+	if n < 1 || n > maxSettleDays {
+		n = 1
+	}
 	loc := time.FixedZone("CST", 8*3600)
 	t := time.Unix(paidAt, 0).In(loc)
 	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-	return day.Add(24 * time.Hour).Unix()
+	return day.Add(time.Duration(n) * 24 * time.Hour).Unix()
 }
 
 func (s *store) addCallbackLog(l callbackLog) error {

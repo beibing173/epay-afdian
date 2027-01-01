@@ -179,7 +179,11 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 		o.Type = "alipay"
 	}
 	if o.RemarkNeed {
-		o.RemarkExpect = fmt.Sprintf("订单编号∶%s（请勿更改该备注，否则支付不到账）", outTradeNo)
+		shop := m.Name
+		if shop == "" {
+			shop = m.PID
+		}
+		o.RemarkExpect = remarkText(m.RemarkTemplate, o, shop)
 	}
 	if err = s.store.createOrder(o); err != nil {
 		if err == errExists {
@@ -291,10 +295,8 @@ func (s *server) markPaid(a afdianOrder) error {
 	if err != nil || got != o.PayAmount {
 		return fmt.Errorf("金额不一致: 期望 %s 实收 %s", formatYuan(o.PayAmount), a.TotalAmount)
 	}
-	if o.RemarkNeed {
-		if !strings.Contains(a.Remark, o.OutTradeNo) {
-			return fmt.Errorf("订单备注不匹配（期望包含 %s，实际 %q）", o.OutTradeNo, a.Remark)
-		}
+	if o.RemarkNeed && !remarkMatches(o, a.Remark) {
+		return fmt.Errorf("订单备注不匹配（期望包含 %s 或 %s，实际 %q）", o.OutTradeNo, o.RemarkExpect, a.Remark)
 	}
 	now := time.Now().Unix()
 	o.Paid, o.PaidAt = true, now
@@ -305,7 +307,7 @@ func (s *server) markPaid(a afdianOrder) error {
 		return err
 	}
 	// 余额：记原额 + 单独手续费流水（商户承担模式才扣）
-	avail := d1At(now)
+	avail := dNAt(now, s.store.settings().settleDays())
 	m, e := s.store.merchant(o.PID)
 	if e != nil {
 		m = merchant{PID: o.PID}

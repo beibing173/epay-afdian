@@ -22,7 +22,8 @@ func merchantNavHTML() string {
 		{"/merchant/", "概览"}, {"/merchant/orders", "我的订单"},
 		{"/merchant/ledger", "余额流水"}, {"/merchant/withdraw", "提现"},
 		{"/merchant/refund", "退款登记"}, {"/merchant/logs", "通知日志"},
-		{"/merchant/api", "接入信息"}, {"/", "首页"}, {"/merchant/logout", "退出"},
+		{"/merchant/settings", "账户设置"}, {"/merchant/api", "接入信息"},
+		{"/", "首页"}, {"/merchant/logout", "退出"},
 	})
 }
 
@@ -123,6 +124,8 @@ func (s *server) merchantRouter(w http.ResponseWriter, r *http.Request, m mercha
 		s.merchantLogs(w, m)
 	case "/api":
 		s.merchantAPIInfo(w, m)
+	case "/settings":
+		s.merchantSettings(w, r, m)
 	default:
 		http.NotFound(w, r)
 	}
@@ -159,6 +162,10 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 	if m.RemarkRequired {
 		remark = "开（备注必须匹配才入账）"
 	}
+	tpl := m.RemarkTemplate
+	if tpl == "" {
+		tpl = "（默认）" + defaultRemarkTemplate
+	}
 	rows := [][]string{}
 	for i, o := range os {
 		if i >= 5 {
@@ -175,20 +182,23 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 <div class="sub">商户号 <code>%s</code> · <a href="/merchant/api">查看接入信息（PID / 密钥 / 接口地址）</a></div>
 <div class="stats">
 <div class="stat"><div class="k">当前余额</div><div class="v">¥%s</div></div>
-<div class="stat"><div class="k">可提现（D+1）</div><div class="v">¥%s</div></div>
+<div class="stat"><div class="k">可提现（D+%d）</div><div class="v">¥%s</div></div>
 <div class="stat"><div class="k">订单</div><div class="v">%d <small>笔</small></div></div>
 <div class="stat"><div class="k">已支付</div><div class="v">%d <small>笔</small></div></div>
 </div>
 <h2>账户设置</h2>
+<div class="hint"><a href="/merchant/settings">修改备注确认与备注内容 →</a></div>
 %s
 <h2>最近订单</h2>
 %s
 <div class="hint"><a href="/merchant/orders">查看全部订单 →</a></div>`,
-		esc(m.Name), esc(m.PID), formatYuan(bal), formatYuan(avail), len(os), paid,
+		esc(m.Name), esc(m.PID), formatYuan(bal), s.store.settings().settleDays(), formatYuan(avail), len(os), paid,
 		table([]string{"项目", "当前值"}, [][]string{
 			{"手续费率", esc(m.effectiveRate(s.store.settings().GlobalFeeRate)) + " %"},
 			{"手续费模式", mode},
 			{"备注确认", remark},
+			{"备注内容", esc(tpl)},
+			{"结算周期", "D+" + strconv.Itoa(s.store.settings().settleDays())},
 			{"商户状态", "启用"},
 		}),
 		table([]string{"商户订单号", "商品", "订单金额", "用户实付", "状态", "时间"}, rows))
@@ -238,7 +248,7 @@ func (s *server) merchantWithdraw(w http.ResponseWriter, r *http.Request, m merc
 		case err != nil || amount <= 0:
 			msg = `<div class="badbox">金额填得不对，请填数字（元），例如 100.00。</div>`
 		case amount > avail:
-			msg = `<div class="badbox">超过可提现余额 ¥` + formatYuan(avail) + `；未满 D+1 的入账还不能提。</div>`
+			msg = fmt.Sprintf(`<div class="badbox">超过可提现余额 ¥%s；未满 D+%d 的入账还不能提。</div>`, formatYuan(avail), s.store.settings().settleDays())
 		case strings.TrimSpace(f.Get("pay_account")) == "":
 			msg = `<div class="badbox">收款账号不能为空，不然平台没法给你打款。</div>`
 		default:
@@ -262,7 +272,7 @@ func (s *server) merchantWithdraw(w http.ResponseWriter, r *http.Request, m merc
 		rows = append(rows, []string{"¥" + formatYuan(w.Amount), esc(w.PayMethod), esc(w.PayAccount), esc(w.Note), st,
 			time.Unix(w.CreatedAt, 0).Format("01-02 15:04")})
 	}
-	form := fmt.Sprintf(`<h1>提现</h1><div class="sub">D+1（次日零点后可提）、不限金额、平台人工打款</div>
+	form := fmt.Sprintf(`<h1>提现</h1><div class="sub">D+%d（入账后第 %d 天零点后可提）、不限金额、平台人工打款</div>
 <div class="note">当前余额 ¥%s ｜ 可提现 <b>¥%s</b></div>%s
 <form method="post" class="formcard">
 金额（元）<input name="amount" placeholder="100.00"><br>
@@ -271,7 +281,8 @@ func (s *server) merchantWithdraw(w http.ResponseWriter, r *http.Request, m merc
 备注 <input name="note" size="40">
 <button class="btn compact" type="submit">申请提现</button></form>
 <h2>我的申请</h2>
-%s`, formatYuan(bal), formatYuan(avail), msg,
+%s`, s.store.settings().settleDays(), s.store.settings().settleDays(),
+		formatYuan(bal), formatYuan(avail), msg,
 		table([]string{"金额", "收款方式", "收款账号", "备注", "状态", "申请时间"}, rows))
 	merchantPage(w, "提现", form)
 }
@@ -366,6 +377,50 @@ func (s *server) merchantAPIInfo(w http.ResponseWriter, m merchant) {
 			{"退款（仅登记）", `<code>` + esc(site) + `/api.php?act=refund</code>`},
 		}))
 	merchantPage(w, "接入信息", body)
+}
+
+// merchantSettings 让商户自己改备注确认开关与备注内容模板，费率等仍由平台后台管。
+func (s *server) merchantSettings(w http.ResponseWriter, r *http.Request, m merchant) {
+	msg := ""
+	if r.Method == http.MethodPost {
+		_ = r.ParseForm()
+		fresh, err := s.store.merchant(m.PID)
+		if err != nil {
+			fresh = m
+		}
+		fresh.RemarkRequired = r.PostForm.Get("remark_required") != ""
+		fresh.RemarkTemplate = normalizeRemarkTemplate(r.PostForm.Get("remark_template"))
+		if err := s.store.saveMerchant(fresh); err != nil {
+			msg = `<div class="badbox">保存失败：` + esc(err.Error()) + `</div>`
+		} else {
+			m = fresh
+			msg = `<div class="note">已保存，之后的新订单立即生效</div>`
+		}
+	}
+	checked := ""
+	if m.RemarkRequired {
+		checked = " checked"
+	}
+	shop := m.Name
+	if shop == "" {
+		shop = m.PID
+	}
+	sample := order{OutTradeNo: "SAMPLE202701020001", TradeNo: "E2027010200012345", Money: 10000, PayAmount: 10600}
+	days := s.store.settings().settleDays()
+	body := fmt.Sprintf(`<h1>账户设置</h1>
+<div class="sub">这里只管付款备注；费率、承担方式、商户状态由平台后台设置</div>%s
+<form method="post" class="formcard">
+<label style="display:flex;gap:8px;align-items:center;cursor:pointer">
+<input type="checkbox" name="remark_required" value="1" style="width:auto;min-width:0;margin:0"%s> 开启订单备注确认</label>
+<div class="sub" style="margin:4px 0 10px">开启后，收银台会要求买家把下面这行字原样填进爱发电订单备注；到账时核对备注里是否含订单号或这行字。</div>
+备注内容模板 <input name="remark_template" value="%s" size="46" placeholder="留空用默认"><br>
+<div class="sub" style="margin:0 0 10px">变量：{out_trade_no} 商户订单号、{trade_no} 平台单号、{money} 订单金额、{pay_amount} 实付金额、{shop} 商户名；最多 200 字。</div>
+<button class="btn compact" type="submit">保存</button></form>
+<h2>效果预览</h2>
+<div class="note">买家在收银台会看到：<br><span class="code">%s</span></div>
+<div class="note">当前结算周期：D+%d（入账后第 %d 天零点可提现），由平台在「全局设置」里调整，商户不能自己改。</div>`,
+		msg, checked, esc(m.RemarkTemplate), esc(remarkText(m.RemarkTemplate, sample, shop)), days, days)
+	merchantPage(w, "账户设置", body)
 }
 
 // indexPage 给根路径一个明确入口，免得只有 /admin/ 一个后台看着像少了东西。

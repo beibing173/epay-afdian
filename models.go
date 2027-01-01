@@ -1,5 +1,7 @@
 package main
 
+import "strings"
+
 // 金额统一用「分」(int64) 存储，避免浮点误差。
 // money      = 商户传入的订单金额
 // feeAmount  = 手续费
@@ -8,6 +10,10 @@ package main
 const (
 	feeModeUser     = "user"     // 用户承担：加价到用户实付
 	feeModeMerchant = "merchant" // 商户承担：从商户结算里扣
+
+	maxSettleDays = 3650 // D+N 的结算天数上限
+	// 商户不填备注模板时用的默认值，含 {out_trade_no} 以兼容原来的备注确认校验
+	defaultRemarkTemplate = "订单编号∶{out_trade_no}（请勿更改该备注，否则支付不到账）"
 )
 
 type merchant struct {
@@ -17,7 +23,8 @@ type merchant struct {
 	FeeRate        string `json:"fee_rate"` // 空 = 跟随全局默认费率
 	FeeMode        string `json:"fee_mode"` // user / merchant
 	RemarkRequired bool   `json:"remark_required"`
-	Status         int    `json:"status"` // 1 启用 0 停用
+	RemarkTemplate string `json:"remark_template"` // 自定义备注模板，留空用默认
+	Status         int    `json:"status"`          // 1 启用 0 停用
 	CreatedAt      int64  `json:"created_at"`
 }
 
@@ -56,7 +63,7 @@ type ledger struct {
 	Amount      int64  `json:"amount"` // 正为入账，负为扣减
 	Note        string `json:"note"`
 	CreatedAt   int64  `json:"created_at"`
-	AvailableAt int64  `json:"available_at"` // D+1 后才可提现
+	AvailableAt int64  `json:"available_at"` // D+N 后才可提现
 }
 
 type withdrawal struct {
@@ -91,7 +98,49 @@ type notifyLog struct {
 
 type settings struct {
 	GlobalFeeRate string `json:"global_fee_rate"` // 默认 6
+	SettleDays    int    `json:"settle_days"`     // D+N，1~3650，默认 1
 	DirectJump    bool   `json:"direct_jump"`     // mapi 下单后直接跳爱发电，不显示确认页
+}
+
+func (st settings) settleDays() int {
+	if st.SettleDays < 1 || st.SettleDays > maxSettleDays {
+		return 1
+	}
+	return st.SettleDays
+}
+
+// normalizeRemarkTemplate 收敛商户填的模板，避免超长内容撑爆收银台和爱发电备注。
+func normalizeRemarkTemplate(template string) string {
+	t := strings.TrimSpace(template)
+	if r := []rune(t); len(r) > 200 {
+		t = string(r[:200])
+	}
+	return t
+}
+
+// remarkText 按商户自定义模板渲染「买家要填进爱发电订单备注」的那行字。
+// 支持 {out_trade_no} {trade_no} {money} {pay_amount} {shop} 变量。
+func remarkText(template string, o order, shop string) string {
+	t := normalizeRemarkTemplate(template)
+	if t == "" {
+		t = defaultRemarkTemplate
+	}
+	return strings.NewReplacer(
+		"{out_trade_no}", o.OutTradeNo,
+		"{trade_no}", o.TradeNo,
+		"{money}", formatYuan(o.Money),
+		"{pay_amount}", formatYuan(o.PayAmount),
+		"{shop}", shop,
+	).Replace(t)
+}
+
+// remarkMatches 备注确认：保留「包含订单号」的宽松匹配（默认模板本来就有订单号），
+// 商户自定义模板时，remark 里出现渲染后的整段文案也算通过，避免自定义内容造成漏单。
+func remarkMatches(o order, remark string) bool {
+	if strings.Contains(remark, o.OutTradeNo) {
+		return true
+	}
+	return o.RemarkExpect != "" && strings.Contains(remark, o.RemarkExpect)
 }
 
 func (m merchant) effectiveRate(global string) string {

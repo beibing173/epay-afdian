@@ -185,7 +185,13 @@ func (s *server) diagnoseOrder(ctx context.Context, no string) string {
 		{"商户订单号 / custom_order_id", `<code>` + esc(o.OutTradeNo) + `</code>`},
 		{"期望实付（custom_price）", "¥" + formatYuan(want) + "（订单 ¥" + formatYuan(o.Money) + " + 手续费 ¥" + formatYuan(o.FeeAmount) + "）"},
 		{"手续费模式", map[string]string{feeModeUser: "用户承担（加价）", feeModeMerchant: "商户承担（扣减）"}[o.FeeMode]},
-		{"备注确认", map[bool]string{true: "开启，需包含 " + o.OutTradeNo, false: "关闭"}[o.RemarkNeed]},
+		{"备注确认", map[bool]string{true: "开启，需含订单号或整段备注", false: "关闭"}[o.RemarkNeed]},
+		{"期望备注内容", func() string {
+			if o.RemarkNeed && o.RemarkExpect != "" {
+				return `<code>` + esc(o.RemarkExpect) + `</code>`
+			}
+			return "—"
+		}()},
 		{"当前状态", map[bool]string{true: "已支付", false: "未支付"}[o.Paid]},
 	})
 	if qerr != nil && found == nil {
@@ -224,8 +230,8 @@ func (s *server) diagnoseOrder(ctx context.Context, no string) string {
 	if pe != nil || got != want {
 		problems = append(problems, fmt.Sprintf("金额对不上：本地期望实付 ¥%s，爱发电返回 ¥%s。最常见是付款时在自选金额页改了金额；手续费加价模式下必须付含手续费的金额。", formatYuan(want), formatYuan(got)))
 	}
-	if o.RemarkNeed && !strings.Contains(a.Remark, o.OutTradeNo) {
-		problems = append(problems, "备注不匹配：这个商户开了备注确认，爱发电返回的 remark 里没有 "+esc(o.OutTradeNo)+"。")
+	if o.RemarkNeed && !remarkMatches(o, a.Remark) {
+		problems = append(problems, "备注不匹配：这个商户开了备注确认，爱发电返回的 remark 里既没有 "+esc(o.OutTradeNo)+"，也没有期望备注 "+esc(o.RemarkExpect)+"。")
 	}
 	conclusion := ""
 	if len(problems) == 0 {
