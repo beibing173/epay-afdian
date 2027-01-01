@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -107,6 +108,7 @@ func (s *server) reconcile(ctx context.Context) {
 	for page := 1; page <= 20; page++ {
 		list, total, err := s.afdianClient().query(ctx, map[string]int{"page": page})
 		if err != nil {
+			s.logCallback("reconcile", "对账查单失败", fmt.Sprintf("第 %d 页：%v", page, err), "", "")
 			slog.Warn("对账查单失败", "page", page, "error", err)
 			return
 		}
@@ -120,12 +122,15 @@ func (s *server) reconcile(ctx context.Context) {
 			}
 			got, e := parseCents(a.TotalAmount)
 			if e != nil || got != o.PayAmount {
+				s.logCallback("reconcile", "对账金额不匹配", fmt.Sprintf("订单 %s 期望 ¥%s，爱发电 ¥%s", o.OutTradeNo, formatYuan(o.PayAmount), a.TotalAmount), a.TradeNo, "")
 				slog.Warn("对账金额不匹配，跳过", "order", o.OutTradeNo)
 				continue
 			}
 			if e = s.markPaid(a); e != nil {
+				s.logCallback("reconcile", "对账入账被拒", fmt.Sprintf("订单 %s：%v", o.OutTradeNo, e), a.TradeNo, "")
 				slog.Warn("对账入账被拒", "order", o.OutTradeNo, "error", e)
 			} else {
+				s.logCallback("reconcile", "对账补单成功", "订单 "+o.OutTradeNo+" 漏掉的回调已补上", a.TradeNo, "")
 				delete(pending, a.CustomOrderID)
 			}
 		}

@@ -106,3 +106,14 @@ func (m merchant) mode() string {
 	}
 	return feeModeUser
 }
+
+// callbackLog 记录每一次爱发电 Webhook 与对账动作，用于回答「到底有没有回调、卡在哪一步」。
+type callbackLog struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"` // webhook / reconcile / diagnose
+	Result    string `json:"result"`
+	Detail    string `json:"detail"`
+	TradeNo   string `json:"trade_no"`
+	Remote    string `json:"remote"`
+	CreatedAt int64  `json:"created_at"`
+}

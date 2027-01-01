@@ -15,32 +15,11 @@ import (
 	"time"
 )
 
-const setupCSS = `
-.wrap{max-width:660px;margin:28px auto}
-.card{padding:30px}
-h2{font-size:15px;margin:26px 0 4px;padding-top:20px;border-top:1px solid #f0f1f3}
-h2:first-of-type{border-top:0;padding-top:0}
-.hint{color:#8a9099;font-size:12px;line-height:1.8;margin:6px 0 12px}
-.field{margin-bottom:12px;font-size:13px}
-.field label{display:block;color:#646a73;margin-bottom:5px}
-.field input{width:100%;padding:10px 12px;border:1px solid #dcdfe6;border-radius:8px;font-size:14px;box-sizing:border-box}
-.field input:focus{outline:none;border-color:#2b6cf6}
-.ghost{background:#f2f5ff;color:#2b6cf6;font-weight:600}
-.ghost:hover{background:#e5ecff}
-.okbox{background:#eaf7ee;border:1px solid #b7e2c3;color:#1d6b39;border-radius:10px;padding:14px;margin:16px 0;font-size:13px;line-height:1.8}
-.badbox{background:#fdeeee;border:1px solid #f5c2c2;color:#a12626;border-radius:10px;padding:14px;margin:16px 0;font-size:13px;line-height:1.8}
-.warnbox{background:#fff8e6;border:1px solid #ffe4a3;color:#8a6514;border-radius:10px;padding:12px;margin:12px 0;font-size:12px;line-height:1.8}
-.okbox b,.badbox b{font-size:15px}
-ul{margin:8px 0 0;padding-left:20px}
-code{background:#f2f3f5;border-radius:4px;padding:2px 5px;font-size:12px;word-break:break-all}
+const setupCSS = `.shell{max-width:680px}
 `
 
 func setupPage(w http.ResponseWriter, title, body string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>
-<style>%s%s</style></head><body><div class="wrap"><div class="card">%s</div></div></body></html>`,
-		html.EscapeString(title), pageCSS, setupCSS, body)
+	renderPage(w, title, "", setupCSS, body)
 }
 
 func (s *server) registerSetup(mux *http.ServeMux) {
@@ -78,27 +57,29 @@ func guessSiteURL(r *http.Request) string {
 func setupForm(siteURL string, allowSkip bool, errHTML string) string {
 	skip := ""
 	if allowSkip {
-		skip = `<button type="button" class="btn ghost" style="margin-top:10px" onclick="finish(true)">连接测试没过也要先装好（SETUP_ALLOW_SKIP）</button>`
+		skip = `<button type="button" class="btn ghost block" style="margin-top:10px" onclick="finish(true)">连接测试没过也要先装好（SETUP_ALLOW_SKIP）</button>`
 	}
-	return fmt.Sprintf(`<h1>三分钟装好</h1>
-<div class="sub">第一次启动才出现这一页。从上往下把带 * 的框填完，点「测试连接」，没问题再点「完成安装」，配置会立刻生效，不用重启容器。</div>
+	return fmt.Sprintf(`<div class="payhead"><div class="payicon">✦</div><h1>三分钟装好</h1>
+<div class="sub">第一次启动才出现这一页。填完点「测试连接」，没问题再点「完成安装」，配置立刻生效，不用重启容器。</div></div>
+<div class="steps"><div class="step"><b>①</b>填写配置</div><div class="step"><b>②</b>测试连接</div><div class="step"><b>③</b>完成安装</div></div>
 %s
 <form id="f" autocomplete="off">
-<h2>① 站点与后台</h2>
+<div class="section">① 站点与后台</div>
 <div class="field"><label>* 站点地址（对外访问本服务的完整地址，不带末尾斜杠）</label>
 <input name="site_url" value="%s" placeholder="https://pay.example.com" required></div>
 <div class="hint">已经按你当前打开页面的地址自动填好了；用反代 + SSL 就保持 <code>https://你的域名</code>，本机测试才是 <code>http://127.0.0.1:1457</code>。这个框在页面最顶上，留空时点按钮会自动补上。爱发电回调、收银台和给商户的跳转都基于它生成。</div>
 <div class="field"><label>* 后台登录密码（至少 6 位）</label><input name="admin_pass" type="password" placeholder="自己记牢，忘了只能删数据卷重装" required></div>
 <div class="field"><label>* 全局默认手续费 %%（商户可单独覆盖）</label><input name="global_fee_rate" value="6" required></div>
 
-<h2>② 爱发电收款账号</h2>
+<div class="section">② 爱发电收款账号</div>
 <div class="hint">在 <a href="https://ifdian.net/dashboard/dev" target="_blank">爱发电开发者后台</a> 拿这两个值，两个必须来自同一个账号；还要在后台开启「自选金额发电」。</div>
 <div class="field"><label>* user_id</label><input name="afdian_user_id" placeholder="开发者后台的 user_id" required></div>
 <div class="field"><label>* API Token</label><input name="afdian_token" type="password" placeholder="复制时别带空格或换行" required></div>
 
 <div id="result"></div>
-<button type="button" class="btn ghost" onclick="testConn()">① 测试连接</button>
-<button type="button" class="btn" style="margin-top:12px" onclick="finish(false)">② 完成安装</button>
+<div style="display:grid;gap:10px;margin-top:6px">
+<button type="button" class="btn ghost block" onclick="testConn()">① 测试连接</button>
+<button type="button" class="btn block" onclick="finish(false)">② 完成安装</button></div>
 %s
 </form>
 <script>

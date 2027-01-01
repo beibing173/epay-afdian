@@ -74,41 +74,44 @@ func loginForm(err string) string {
 		note = `<div class="note">` + html.EscapeString(err) + `</div>`
 	}
 	return `<h1>后台登录</h1><div class="sub">管理商户、订单和提现</div>` + note +
-		`<form method="post"><input name="password" type="password" placeholder="后台密码" style="width:100%;padding:12px;border:1px solid #dcdfe6;border-radius:8px;margin-bottom:14px">
+		`<form method="post"><input name="password" type="password" placeholder="后台密码" style="margin-bottom:14px">
 <button class="btn" type="submit">登录</button></form>`
 }
 
-const adminNav = `<div style="margin-bottom:20px;font-size:13px;line-height:2">
-<a href="/admin/">概览</a> · <a href="/admin/merchants">商户</a> · <a href="/admin/orders">订单</a> ·
-<a href="/admin/ledger">余额流水</a> · <a href="/admin/withdrawals">提现</a> ·
-<a href="/admin/refunds">退款登记</a> · <a href="/admin/logs">通知日志</a> ·
-<a href="/admin/settings">全局设置</a> · <a href="/admin/afdian-ping">爱发电连接检查</a> ·
-<a href="/merchant/login">商户中心</a> · <a href="/admin/logout">退出</a></div>`
+func adminNavHTML() string {
+	return navHTML([][2]string{
+		{"/admin/", "概览"}, {"/admin/merchants", "商户"}, {"/admin/orders", "订单"},
+		{"/admin/ledger", "余额流水"}, {"/admin/withdrawals", "提现"},
+		{"/admin/refunds", "退款登记"}, {"/admin/logs", "通知日志"},
+		{"/admin/settings", "全局设置"}, {"/admin/afdian-ping", "连接检查"}, {"/admin/callbacks", "回调诊断"},
+		{"/merchant/login", "商户中心"}, {"/admin/logout", "退出"},
+	})
+}
 
 func adminPage(w http.ResponseWriter, title, body string) {
-	page(w, title, adminNav+body)
+	dashboardPage(w, title, adminNavHTML(), body)
 }
 
 func esc(v any) string { return html.EscapeString(fmt.Sprint(v)) }
 
 func table(headers []string, rows [][]string) string {
 	var b strings.Builder
-	b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr>`)
+	b.WriteString(`<div class="table-wrap"><table><thead><tr>`)
 	for _, h := range headers {
-		fmt.Fprintf(&b, `<th style="text-align:left;padding:8px;border-bottom:2px solid #eee;white-space:nowrap">%s</th>`, esc(h))
+		fmt.Fprintf(&b, `<th>%s</th>`, esc(h))
 	}
 	b.WriteString(`</tr></thead><tbody>`)
 	for _, row := range rows {
 		b.WriteString(`<tr>`)
 		for _, cell := range row {
-			fmt.Fprintf(&b, `<td style="padding:8px;border-bottom:1px solid #f2f3f5;vertical-align:top">%s</td>`, cell)
+			fmt.Fprintf(&b, `<td>%s</td>`, statusTag(cell))
 		}
 		b.WriteString(`</tr>`)
 	}
 	if len(rows) == 0 {
-		fmt.Fprintf(&b, `<tr><td colspan="%d" style="padding:20px;color:#8a9099">暂时没有记录</td></tr>`, len(headers))
+		fmt.Fprintf(&b, `<tr><td colspan="%d" style="color:var(--muted);padding:22px">暂时没有记录</td></tr>`, len(headers))
 	}
-	return b.String() + `</tbody></table>`
+	return b.String() + `</tbody></table></div>`
 }
 
 func (s *server) adminRouter(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +134,8 @@ func (s *server) adminRouter(w http.ResponseWriter, r *http.Request) {
 		s.adminSettings(w, r)
 	case "/afdian-ping":
 		s.adminAfdianPing(w)
+	case "/callbacks":
+		s.adminCallbacks(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -153,11 +158,14 @@ func (s *server) adminHome(w http.ResponseWriter) {
 	}
 	st := s.store.settings()
 	adminPage(w, "概览", fmt.Sprintf(`<h1>概览</h1><div class="sub">全部数据都存在本地数据库里</div>
-<div class="row"><span class="label">商户数</span><span>%d</span></div>
-<div class="row"><span class="label">订单数 / 已支付</span><span>%d / %d</span></div>
-<div class="row"><span class="label">待处理提现申请</span><span>%d</span></div>
-<div class="row"><span class="label">全局默认手续费</span><span>%s%%</span></div>
-<div class="row"><span class="label">爱发电收款账号</span><span>%s</span></div>
+<div class="stats">
+<div class="stat"><div class="k">商户</div><div class="v">%d <small>个</small></div></div>
+<div class="stat"><div class="k">订单 / 已支付</div><div class="v">%d <small>/ %d</small></div></div>
+<div class="stat"><div class="k">待处理提现</div><div class="v">%d <small>笔</small></div></div>
+<div class="stat"><div class="k">全局默认手续费</div><div class="v">%s<small>%%</small></div></div>
+</div>
+<h2>收款账号</h2>
+<div class="rows"><div class="row"><span class="label">爱发电 user_id</span><span><code>%s</code></span></div></div>
 <div class="note">提现为人工处理：钱在爱发电账号里，后台只记账和登记，不会自动打款。</div>`,
 		len(ms), len(os), paid, pendingW, esc(st.GlobalFeeRate), esc(s.getConfig().AfdianUserID)))
 }
@@ -202,13 +210,13 @@ func (s *server) adminMerchants(w http.ResponseWriter, r *http.Request) {
 			"¥" + formatYuan(bal), "¥" + formatYuan(avail)})
 	}
 	form := `<h1>商户</h1><div class="sub">新增或编辑：填同一个商户 ID 就是修改</div>
-<form method="post" style="background:#fafbfc;padding:14px;border-radius:10px;margin-bottom:20px;font-size:13px;line-height:2.4">
+<form method="post" class="formcard">
 商户 ID <input name="pid" required> 密钥 <input name="key" required> 名称 <input name="name"><br>
 费率% <input name="fee_rate" placeholder="留空跟随全局"> 
 承担方式 <select name="fee_mode"><option value="user">用户承担（加价）</option><option value="merchant">商户承担（结算扣减）</option></select><br>
 <label><input type="checkbox" name="status" checked> 启用</label>
 <label><input type="checkbox" name="remark_required"> 开启订单备注确认</label>
-<button class="btn" type="submit" style="width:auto;padding:8px 22px;margin-top:10px;font-size:14px">保存</button></form>`
+<button class="btn compact" type="submit" style="margin-top:10px">保存</button></form>`
 	adminPage(w, "商户", form+table([]string{"商户ID", "名称", "密钥", "费率", "承担方式", "备注确认", "状态", "余额", "可提现"}, rows))
 }
 
@@ -279,7 +287,7 @@ func (s *server) adminWithdrawals(w http.ResponseWriter, r *http.Request) {
 		action := "—"
 		if wd.Status == "pending" {
 			action = fmt.Sprintf(`<form method="post" style="white-space:nowrap"><input type="hidden" name="id" value="%s">
-<button name="action" value="paid">已打款</button> <button name="action" value="rejected">驳回</button></form>`, esc(wd.ID))
+<button class="btn compact" name="action" value="paid">已打款</button> <button class="btn compact" name="action" value="rejected">驳回</button></form>`, esc(wd.ID))
 		}
 		rows = append(rows, []string{esc(wd.PID), "¥" + formatYuan(wd.Amount), esc(wd.PayMethod),
 			esc(wd.PayAccount), esc(wd.Note), esc(wd.Status),
@@ -292,13 +300,13 @@ func (s *server) adminWithdrawals(w http.ResponseWriter, r *http.Request) {
 		opts += fmt.Sprintf(`<option value="%s">%s（可提 ¥%s）</option>`, esc(m.PID), esc(m.Name), formatYuan(avail))
 	}
 	form := `<h1>提现</h1><div class="sub">D+1（次日零点后可提）、不限金额、人工打款</div>
-<form method="post" style="background:#fafbfc;padding:14px;border-radius:10px;margin-bottom:20px;font-size:13px;line-height:2.6">
+<form method="post" class="formcard">
 <input type="hidden" name="kind" value="new">
 商户 <select name="pid">` + opts + `</select> 金额（元）<input name="amount" placeholder="100.00"><br>
 收款方式 <input name="pay_method" placeholder="支付宝 / 微信 / 银行卡">
 收款账号 <input name="pay_account"><br>
 备注 <input name="note" size="40">
-<button class="btn" type="submit" style="width:auto;padding:8px 22px;font-size:14px">提交申请</button></form>`
+<button class="btn compact" type="submit">提交申请</button></form>`
 	adminPage(w, "提现", form+table([]string{"商户", "金额", "收款方式", "账号", "备注", "状态", "申请时间", "处理"}, rows))
 }
 
@@ -322,7 +330,7 @@ func (s *server) adminRefunds(w http.ResponseWriter, r *http.Request) {
 	for _, c := range cases {
 		action := "—"
 		if c.Status == "pending" {
-			action = fmt.Sprintf(`<form method="post"><input type="hidden" name="id" value="%s"><button>标记已处理</button></form>`, esc(c.ID))
+			action = fmt.Sprintf(`<form method="post"><input type="hidden" name="id" value="%s"><button class="btn compact">标记已处理</button></form>`, esc(c.ID))
 		}
 		rows = append(rows, []string{esc(c.PID), esc(c.TradeNo), "¥" + formatYuan(c.Money),
 			esc(c.Reason), esc(c.Status), time.Unix(c.CreatedAt, 0).Format("01-02 15:04"), action})
@@ -373,9 +381,9 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 		msg = `<div class="note">` + esc(msg) + `</div>`
 	}
 	adminPage(w, "全局设置", fmt.Sprintf(`<h1>全局设置</h1><div class="sub">商户没单独填费率时，用这里的默认值</div>%s
-<form method="post" style="font-size:14px;line-height:2.6">全局默认手续费（%%）
-<input name="global_fee_rate" value="%s" style="padding:8px;border:1px solid #dcdfe6;border-radius:6px">
-<button class="btn" type="submit" style="width:auto;padding:8px 22px;font-size:14px">保存</button></form>
+<form method="post" class="formcard">全局默认手续费（%%）
+<input name="global_fee_rate" value="%s">
+<button class="btn compact" type="submit">保存</button></form>
 <div class="note">站点地址、爱发电收款账号、API Token、后台密码由首次启动的安装引导写入数据卷，这里改不了；要重装就清空数据卷里的数据库再启动。</div>`,
 		msg, esc(st.GlobalFeeRate)))
 }

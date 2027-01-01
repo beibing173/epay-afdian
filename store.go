@@ -19,7 +19,7 @@ var (
 	errExists   = errors.New("order already exists")
 )
 
-var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals", "refunds", "notifylogs"}
+var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals", "refunds", "notifylogs", "callbacklogs"}
 
 type store struct{ db *bolt.DB }
 
@@ -368,4 +368,34 @@ func d1At(paidAt int64) int64 {
 	t := time.Unix(paidAt, 0).In(loc)
 	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 	return day.Add(24 * time.Hour).Unix()
+}
+
+func (s *store) addCallbackLog(l callbackLog) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("callbacklogs"))
+		if e := putJSON(b, l.ID, l); e != nil {
+			return e
+		}
+		// 只留最近 300 条，避免数据卷无限增长
+		keys := [][]byte{}
+		_ = b.ForEach(func(k, _ []byte) error { keys = append(keys, append([]byte(nil), k...)); return nil })
+		if len(keys) > 300 {
+			sort.Slice(keys, func(i, j int) bool { return string(keys[i]) < string(keys[j]) })
+			for _, k := range keys[:len(keys)-300] {
+				_ = b.Delete(k)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *store) callbackLogs() []callbackLog {
+	var out []callbackLog
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		var e error
+		out, e = listJSON[callbackLog](tx.Bucket([]byte("callbacklogs")))
+		return e
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
 }

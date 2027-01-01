@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -199,6 +200,16 @@ func (s *server) cashierURL(o order) string {
 // ---------- 爱发电 Webhook ----------
 
 func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
+	remote := r.RemoteAddr
+	if x := r.Header.Get("X-Forwarded-For"); x != "" {
+		remote = x
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		s.logCallback("webhook", "请求体读不了", err.Error(), "", remote)
+		respondJSON(w, map[string]any{"ec": 400, "em": "invalid JSON"})
+		return
+	}
 	var event struct {
 		Data struct {
 			Sign  string      `json:"sign"`
@@ -206,46 +217,60 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			Order afdianOrder `json:"order"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&event); err != nil {
+	if err = json.Unmarshal(raw, &event); err != nil {
+		s.logCallback("webhook", "请求体不是合法 JSON", err.Error()+" 片段："+prefix(string(raw), 200), "", remote)
 		respondJSON(w, map[string]any{"ec": 400, "em": "invalid JSON"})
 		return
 	}
 	if event.Data.Type != "order" || event.Data.Order.TradeNo == "" {
-		respondJSON(w, map[string]any{"ec": 200, "em": ""}) // 后台测试事件
+		s.logCallback("webhook", "测试事件/非订单事件", "type="+event.Data.Type+"，已回 ec=200", "", remote)
+		respondJSON(w, map[string]any{"ec": 200, "em": ""})
 		return
 	}
 	trade := event.Data.Order.TradeNo
+	s.logCallback("webhook", "收到订单回调", "爱发电订单号 "+trade+"，正文："+prefix(string(raw), 250), trade, remote)
 	if len(trade) > 128 {
+		s.logCallback("webhook", "订单号异常", "长度超限", trade, remote)
 		respondJSON(w, map[string]any{"ec": 400, "em": "invalid trade number"})
 		return
 	}
 	// 签名是爱发电 2025-07-01 新增的：带签名就严格验；不带签名仍允许进入，
 	// 因为下面一定会主动调 API 查单，只信 API 结果，伪造请求也造不出入账。
 	if event.Data.Sign != "" {
-		if err := verifyWebhook(s.webhookKey, event.Data.Order, event.Data.Sign); err != nil {
+		if err = verifyWebhook(s.webhookKey, event.Data.Order, event.Data.Sign); err != nil {
+			s.logCallback("webhook", "验签失败", err.Error(), trade, remote)
 			slog.Warn("webhook 验签失败", "error", err)
 			respondJSON(w, map[string]any{"ec": 403, "em": "invalid webhook signature"})
 			return
 		}
 	} else {
+		s.logCallback("webhook", "未带签名", "以 API 查单结果为准", trade, remote)
 		slog.Warn("webhook 未带签名，将以 API 查单结果为准", "trade", trade)
 	}
 	list, _, err := s.afdianClient().query(r.Context(), map[string]string{"out_trade_no": trade})
 	if err != nil {
+		s.logCallback("webhook", "查单失败", err.Error(), trade, remote)
 		slog.Warn("webhook 查单失败", "error", err)
 		respondJSON(w, map[string]any{"ec": 500, "em": "order verification unavailable"})
 		return
 	}
+	matched := false
 	for _, a := range list {
 		if a.TradeNo != trade {
 			continue
 		}
-		// 只信 API 主动查回来的结果，不信任 Webhook 正文里的金额/状态。
+		matched = true
 		if err = s.markPaid(a); err != nil {
+			s.logCallback("webhook", "入账被拒", err.Error(), trade, remote)
 			slog.Warn("订单入账被拒", "trade", trade, "error", err)
 			respondJSON(w, map[string]any{"ec": 400, "em": "payment does not match order"})
 			return
 		}
+	}
+	if !matched {
+		s.logCallback("webhook", "查单没找到该订单", fmt.Sprintf("爱发电对 out_trade_no=%s 返回 %d 条，都不匹配", trade, len(list)), trade, remote)
+	} else {
+		s.logCallback("webhook", "回调处理完成", "查单匹配并已按结果处理", trade, remote)
 	}
 	respondJSON(w, map[string]any{"ec": 200, "em": ""})
 }

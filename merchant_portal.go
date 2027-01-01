@@ -17,14 +17,17 @@ import (
 
 const merchantCookie = "epay_merchant"
 
-const merchantNav = `<div style="margin-bottom:20px;font-size:13px;line-height:2">
-<a href="/merchant/">概览</a> · <a href="/merchant/orders">我的订单</a> ·
-<a href="/merchant/ledger">余额流水</a> · <a href="/merchant/withdraw">提现</a> ·
-<a href="/merchant/refund">退款登记</a> · <a href="/merchant/logs">通知日志</a> ·
-<a href="/merchant/api">接入信息</a> · <a href="/">首页</a> · <a href="/merchant/logout">退出</a></div>`
+func merchantNavHTML() string {
+	return navHTML([][2]string{
+		{"/merchant/", "概览"}, {"/merchant/orders", "我的订单"},
+		{"/merchant/ledger", "余额流水"}, {"/merchant/withdraw", "提现"},
+		{"/merchant/refund", "退款登记"}, {"/merchant/logs", "通知日志"},
+		{"/merchant/api", "接入信息"}, {"/", "首页"}, {"/merchant/logout", "退出"},
+	})
+}
 
 func merchantPage(w http.ResponseWriter, title, body string) {
-	page(w, title, merchantNav+body)
+	dashboardPage(w, title, merchantNavHTML(), body)
 }
 
 func (s *server) merchantToken(m merchant) string {
@@ -98,8 +101,8 @@ func merchantLoginForm(err string) string {
 	}
 	return `<h1>商户中心</h1><div class="sub">用商户号 PID 和商户密钥登录，查看订单、余额、提现和接入信息</div>` + note +
 		`<form method="post" style="font-size:13px;line-height:2.6">
-<label>商户号 PID</label><br><input name="pid" placeholder="例如 1001" style="width:100%;padding:11px;border:1px solid #dcdfe6;border-radius:8px"><br>
-<label>商户密钥 KEY</label><br><input name="key" type="password" placeholder="后台建商户时设的密钥" style="width:100%;padding:11px;border:1px solid #dcdfe6;border-radius:8px;margin-bottom:14px"><br>
+<label>商户号 PID</label><br><input name="pid" placeholder="例如 1001" ><br>
+<label>商户密钥 KEY</label><br><input name="key" type="password" placeholder="后台建商户时设的密钥" style="margin-bottom:14px"><br>
 <button class="btn" type="submit">登录</button></form>
 <div class="hint" style="margin-top:18px">没有商户号？找平台管理员在后台「商户」里给你建一个。</div>`
 }
@@ -169,10 +172,13 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 			time.Unix(o.CreatedAt, 0).Format("01-02 15:04")})
 	}
 	body := fmt.Sprintf(`<h1>您好，%s</h1>
-<div class="sub">商户号 %s · <a href="/merchant/api">查看接入信息（PID / 密钥 / 接口地址）</a></div>
-<div class="note" style="font-size:14px;line-height:2.2">
-当前余额 <b>¥%s</b> ｜ 可提现 <b>¥%s</b>（D+1 后可提）<br>
-订单 %d 笔 ｜ 已支付 %d 笔</div>
+<div class="sub">商户号 <code>%s</code> · <a href="/merchant/api">查看接入信息（PID / 密钥 / 接口地址）</a></div>
+<div class="stats">
+<div class="stat"><div class="k">当前余额</div><div class="v">¥%s</div></div>
+<div class="stat"><div class="k">可提现（D+1）</div><div class="v">¥%s</div></div>
+<div class="stat"><div class="k">订单</div><div class="v">%d <small>笔</small></div></div>
+<div class="stat"><div class="k">已支付</div><div class="v">%d <small>笔</small></div></div>
+</div>
 <h2>账户设置</h2>
 %s
 <h2>最近订单</h2>
@@ -258,12 +264,12 @@ func (s *server) merchantWithdraw(w http.ResponseWriter, r *http.Request, m merc
 	}
 	form := fmt.Sprintf(`<h1>提现</h1><div class="sub">D+1（次日零点后可提）、不限金额、平台人工打款</div>
 <div class="note">当前余额 ¥%s ｜ 可提现 <b>¥%s</b></div>%s
-<form method="post" style="background:#fafbfc;padding:14px;border-radius:10px;margin:16px 0;font-size:13px;line-height:2.8">
+<form method="post" class="formcard">
 金额（元）<input name="amount" placeholder="100.00"><br>
 收款方式 <input name="pay_method" placeholder="支付宝 / 微信 / 银行卡">
 收款账号 <input name="pay_account"><br>
 备注 <input name="note" size="40">
-<button class="btn" type="submit" style="width:auto;padding:8px 22px;font-size:14px">申请提现</button></form>
+<button class="btn compact" type="submit">申请提现</button></form>
 <h2>我的申请</h2>
 %s`, formatYuan(bal), formatYuan(avail), msg,
 		table([]string{"金额", "收款方式", "收款账号", "备注", "状态", "申请时间"}, rows))
@@ -308,10 +314,10 @@ func (s *server) merchantRefund(w http.ResponseWriter, r *http.Request, m mercha
 	}
 	merchantPage(w, "退款登记", `<h1>退款登记</h1>
 <div class="sub">爱发电没有退款接口，这里只做登记，平台在后台看到后线下人工处理</div>`+msg+
-		`<form method="post" style="background:#fafbfc;padding:14px;border-radius:10px;margin:16px 0;font-size:13px;line-height:2.8">
+		`<form method="post" class="formcard">
 订单号 <input name="trade_no" placeholder="平台单号或商户订单号"> 金额（元）<input name="money" placeholder="100.00"><br>
 原因 <input name="reason" size="40">
-<button class="btn" type="submit" style="width:auto;padding:8px 22px;font-size:14px">提交登记</button></form>
+<button class="btn compact" type="submit">提交登记</button></form>
 <h2>我的登记</h2>`+table([]string{"订单号", "金额", "原因", "状态", "时间"}, rows))
 }
 
@@ -340,7 +346,7 @@ func (s *server) merchantAPIInfo(w http.ResponseWriter, m merchant) {
 <h2>接口地址</h2>
 %s
 <h2>MD5 签名规则</h2>
-<div class="note" style="text-align:left;line-height:2">
+<div class="note" class="notebox">
 ① 除 <code>sign</code>、<code>sign_type</code> 外的参数按参数名 ASCII 升序排序；<br>
 ② 拼成 <code>k=v&k=v</code>（值不 URL 编码、空值不参与）；<br>
 ③ 末尾直接接上商户密钥，做 32 位小写 MD5，作为 <code>sign</code>；<br>
@@ -364,11 +370,13 @@ func (s *server) merchantAPIInfo(w http.ResponseWriter, m merchant) {
 
 // indexPage 给根路径一个明确入口，免得只有 /admin/ 一个后台看着像少了东西。
 func indexPage(w http.ResponseWriter) {
-	page(w, "易支付 · 爱发电收款", `<h1>支付服务</h1>
-<div class="sub">易支付协议兼容 · 爱发电收款透传</div>
-<div class="note" style="font-size:14px;line-height:2.4">
-<a href="/merchant/login">商户中心</a> —— 查订单、看余额、申请提现、拿接入信息<br>
-<a href="/admin/login">平台管理后台</a> —— 管理商户、订单、提现与全局设置
+	page(w, "易支付 · 爱发电收款", `<div class="payhead"><div class="payicon">◈</div>
+<h1>支付服务</h1><div class="sub">易支付协议兼容 · 爱发电收款透传</div></div>
+<div class="entry-grid">
+<a class="entry" href="/merchant/login"><span class="entry-ico">▤</span><b>商户中心</b>
+<span>查订单 · 看余额 · 申请提现 · 接入信息</span><em>PID + 商户密钥 →</em></a>
+<a class="entry" href="/admin/login"><span class="entry-ico">⚙</span><b>平台管理后台</b>
+<span>管理商户 · 订单 · 提现 · 全局设置</span><em>后台密码 →</em></a>
 </div>
-<div class="hint">商户用 PID + 商户密钥登录商户中心；平台后台用安装时设的后台密码登录。</div>`)
+<div class="hint">商户程序对接时，「易支付接口地址」填本服务的站点根地址（不带 /submit.php）。</div>`)
 }
