@@ -161,7 +161,7 @@ func (s *server) handlePayGo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	http.Redirect(w, r, s.afdian.checkout(o), http.StatusFound)
+	http.Redirect(w, r, s.afdianClient().checkout(o), http.StatusFound)
 }
 
 func (s *server) handlePayStatus(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +171,7 @@ func (s *server) handlePayStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	respondJSON(w, map[string]any{
 		"paid":       o.Paid,
-		"return_url": s.cfg.SiteURL + "/pay/return?order_no=" + url.QueryEscape(o.TradeNo),
+		"return_url": s.getConfig().SiteURL + "/pay/return?order_no=" + url.QueryEscape(o.TradeNo),
 	})
 }
 

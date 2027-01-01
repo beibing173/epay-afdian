@@ -17,7 +17,7 @@ const adminCookie = "epay_admin"
 
 func (s *server) adminToken() string {
 	exp := time.Now().Add(24 * time.Hour).Unix()
-	h := hmac.New(sha256.New, []byte(s.cfg.AdminPass))
+	h := hmac.New(sha256.New, []byte(s.getConfig().AdminPass))
 	_, _ = h.Write([]byte(fmt.Sprintf("admin|%d", exp)))
 	return fmt.Sprintf("%d|%s", exp, base64.RawURLEncoding.EncodeToString(h.Sum(nil)))
 }
@@ -35,7 +35,7 @@ func (s *server) isAdmin(r *http.Request) bool {
 	if err != nil || exp < time.Now().Unix() {
 		return false
 	}
-	h := hmac.New(sha256.New, []byte(s.cfg.AdminPass))
+	h := hmac.New(sha256.New, []byte(s.getConfig().AdminPass))
 	_, _ = h.Write([]byte(fmt.Sprintf("admin|%d", exp)))
 	want := base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 	return hmac.Equal([]byte(parts[1]), []byte(want))
@@ -45,7 +45,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/login", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			_ = r.ParseForm()
-			if r.PostForm.Get("password") == s.cfg.AdminPass {
+			if r.PostForm.Get("password") == s.getConfig().AdminPass {
 				http.SetCookie(w, &http.Cookie{Name: adminCookie, Value: s.adminToken(), Path: "/admin", HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: time.Now().Add(24 * time.Hour)})
 				http.Redirect(w, r, "/admin/", http.StatusFound)
 				return
@@ -158,7 +158,7 @@ func (s *server) adminHome(w http.ResponseWriter) {
 <div class="row"><span class="label">全局默认手续费</span><span>%s%%</span></div>
 <div class="row"><span class="label">爱发电收款账号</span><span>%s</span></div>
 <div class="note">提现为人工处理：钱在爱发电账号里，后台只记账和登记，不会自动打款。</div>`,
-		len(ms), len(os), paid, pendingW, esc(st.GlobalFeeRate), esc(s.cfg.AfdianUserID)))
+		len(ms), len(os), paid, pendingW, esc(st.GlobalFeeRate), esc(s.getConfig().AfdianUserID)))
 }
 
 func (s *server) adminMerchants(w http.ResponseWriter, r *http.Request) {
@@ -347,18 +347,12 @@ func (s *server) adminLogs(w http.ResponseWriter) {
 func (s *server) adminAfdianPing(w http.ResponseWriter) {
 	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	msg, err := s.afdian.ping(c)
-	level := "note"
-	text := "✅ " + msg
-	if err != nil {
-		level = "big"
-		text = "❌ " + msg
-	}
+	d := diagnose(s.afdianClient().ping(c))
 	adminPage(w, "爱发电连接检查", fmt.Sprintf(`<h1>爱发电连接检查</h1>
-<div class="sub">调用 /api/open/ping 验证 user_id 与 API Token 的签名是否正确</div>
-<div class="%s" style="font-size:15px;text-align:left">%s</div>
-<div class="note">Webhook 通知地址填：%s/afdian<br>爱发电返回 {"ec":200} 才算收到回调；服务异常时可能漏推，所以另有每 5 分钟一次的对账兜底。</div>
-<a class="btn" href="/admin/">返回概览</a>`, level, esc(text), esc(s.cfg.SiteURL)))
+<div class="sub">调用 /api/open/ping 验证 user_id 与 API Token 的签名是否正确，连不上会告诉你是哪一步出的问题</div>
+%s
+<div class="note">Webhook 通知地址填：<code>%s/afdian</code><br>爱发电返回 {"ec":200} 才算收到回调；服务异常时可能漏推，所以另有每 5 分钟一次的对账兜底。</div>
+<a class="btn" href="/admin/">返回概览</a>`, diagHTML(d), esc(s.getConfig().SiteURL)))
 }
 
 func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
@@ -381,6 +375,6 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 <form method="post" style="font-size:14px;line-height:2.6">全局默认手续费（%%）
 <input name="global_fee_rate" value="%s" style="padding:8px;border:1px solid #dcdfe6;border-radius:6px">
 <button class="btn" type="submit" style="width:auto;padding:8px 22px;font-size:14px">保存</button></form>
-<div class="note">爱发电收款账号、API Token、后台密码等敏感配置在 .env / 环境变量里，不在页面改。</div>`,
+<div class="note">站点地址、爱发电收款账号、API Token、后台密码由首次启动的安装引导写入数据卷，这里改不了；要重装就清空数据卷里的数据库再启动。</div>`,
 		msg, esc(st.GlobalFeeRate)))
 }

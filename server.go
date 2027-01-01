@@ -10,15 +10,40 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type server struct {
+	mu         sync.RWMutex
 	cfg        config
 	store      *store
 	afdian     *afdianClient
 	http       *http.Client
 	webhookKey *rsa.PublicKey
+	installed  atomic.Bool
+}
+
+// 安装完成时会在运行中替换配置与爱发电客户端，所以读取一律走访问器。
+func (s *server) getConfig() config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+func (s *server) afdianClient() *afdianClient {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.afdian
+}
+
+func (s *server) applyConfig(c config) {
+	s.mu.Lock()
+	s.cfg = c
+	s.afdian = c.newAfdian(s.http)
+	s.mu.Unlock()
+	s.installed.Store(true)
 }
 
 func (s *server) routes() http.Handler {
@@ -43,10 +68,27 @@ func (s *server) routes() http.Handler {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		respondJSON(w, map[string]string{"status": "ok"})
+		respondJSON(w, map[string]any{"status": "ok", "installed": s.installed.Load()})
 	})
+	s.registerSetup(mux)
 	s.registerAdmin(mux)
-	return mux
+	return s.setupGate(mux)
+}
+
+// setupGate：还没安装时，除了安装向导和健康检查，其它页面一律跳到 /setup。
+func (s *server) setupGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.installed.Load() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		p := r.URL.Path
+		if p == "/healthz" || p == "/setup" || strings.HasPrefix(p, "/setup/") || p == "/favicon.ico" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Redirect(w, r, "/setup", http.StatusFound)
+	})
 }
 
 func respondJSON(w http.ResponseWriter, v any) {
@@ -143,7 +185,7 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 }
 
 func (s *server) cashierURL(o order) string {
-	return s.cfg.SiteURL + "/pay/cashier?order_no=" + url.QueryEscape(o.TradeNo)
+	return s.getConfig().SiteURL + "/pay/cashier?order_no=" + url.QueryEscape(o.TradeNo)
 }
 
 // ---------- 爱发电 Webhook ----------
@@ -180,7 +222,7 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	} else {
 		slog.Warn("webhook 未带签名，将以 API 查单结果为准", "trade", trade)
 	}
-	list, _, err := s.afdian.query(r.Context(), map[string]string{"out_trade_no": trade})
+	list, _, err := s.afdianClient().query(r.Context(), map[string]string{"out_trade_no": trade})
 	if err != nil {
 		slog.Warn("webhook 查单失败", "error", err)
 		respondJSON(w, map[string]any{"ec": 500, "em": "order verification unavailable"})

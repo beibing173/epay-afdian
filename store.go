@@ -80,6 +80,23 @@ func listJSON[T any](b *bolt.Bucket) ([]T, error) {
 	return out, err
 }
 
+// ---------- 安装配置 ----------
+
+// installConfig 返回落库的安装配置；第二个返回值表示是否已经装好。
+func (s *store) installConfig() (installConfig, bool) {
+	var ic installConfig
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return getJSON(tx.Bucket([]byte("meta")), "install", &ic)
+	})
+	return ic, err == nil && ic.InstalledAt > 0
+}
+
+func (s *store) saveInstallConfig(ic installConfig) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return putJSON(tx.Bucket([]byte("meta")), "install", ic)
+	})
+}
+
 // ---------- 全局设置 ----------
 
 func (s *store) settings() settings {

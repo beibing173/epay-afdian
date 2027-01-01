@@ -105,7 +105,7 @@ func (s *server) reconcile(ctx context.Context) {
 		return
 	}
 	for page := 1; page <= 20; page++ {
-		list, total, err := s.afdian.query(ctx, map[string]int{"page": page})
+		list, total, err := s.afdianClient().query(ctx, map[string]int{"page": page})
 		if err != nil {
 			slog.Warn("对账查单失败", "page", page, "error", err)
 			return

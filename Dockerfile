@@ -7,9 +7,13 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/epay-afdian .
 
 FROM alpine:3.19
 RUN apk add --no-cache ca-certificates tzdata
-ENV TZ=Asia/Shanghai
+ENV TZ=Asia/Shanghai \
+    PORT=1457 \
+    DB_PATH=data/epay.db
 WORKDIR /app
 COPY --from=build /out/epay-afdian ./epay-afdian
-EXPOSE 5000
+EXPOSE 1457
 VOLUME ["/app/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD wget -qO- "http://127.0.0.1:${PORT}/healthz" || exit 1
 CMD ["./epay-afdian"]

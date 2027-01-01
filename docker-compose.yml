@@ -1,10 +1,18 @@
+# 一条命令就能起：docker compose up -d --build
+# 不需要 .env：首次启动打开 http://服务器IP:1457/setup 走安装引导即可。
 services:
   epay-afdian:
     build: .
+    image: epay-afdian:local
     container_name: epay-afdian
-    env_file: .env
     ports:
-      - "127.0.0.1:5000:5000"
+      - "1457:1457"
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+    # 想跳过安装向导（无人值守）时，取消下面注释并填好四项：
+    # environment:
+    #   SITE_URL: https://pay.example.com
+    #   AFDIAN_USER_ID: ""
+    #   AFDIAN_TOKEN: ""
+    #   ADMIN_PASSWORD: ""

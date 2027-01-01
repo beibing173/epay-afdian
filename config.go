@@ -2,51 +2,114 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 )
 
+// HTTPDoer 便于安装向导里用临时客户端测试连接，而不影响正在运行的正式客户端。
+type HTTPDoer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
 type config struct {
 	SiteURL      string
 	AfdianUserID string
 	AfdianToken  string
+	AfdianBase   string // 爱发电 API 根地址，默认 https://ifdian.net
 	Port         string
 	DBPath       string
 	AdminPass    string
 	GlobalRate   string
 }
 
-func loadConfig() (config, error) {
+// installConfig 是安装向导（或环境变量预置安装）落库的配置，重启后依然生效。
+type installConfig struct {
+	SiteURL       string `json:"site_url"`
+	AfdianUserID  string `json:"afdian_user_id"`
+	AfdianToken   string `json:"afdian_token"`
+	AdminPass     string `json:"admin_pass"`
+	GlobalFeeRate string `json:"global_fee_rate"`
+	InstalledAt   int64  `json:"installed_at"`
+}
+
+// baseConfig 只读取与安装无关的运行参数，绝不因为"还没配置"而退出，
+// 这样一条 docker run 就能先把安装向导跑起来。
+func baseConfig() (config, error) {
 	c := config{
-		SiteURL:      strings.TrimRight(os.Getenv("SITE_URL"), "/"),
-		AfdianUserID: os.Getenv("AFDIAN_USER_ID"),
-		AfdianToken:  os.Getenv("AFDIAN_TOKEN"),
-		Port:         envDefault("PORT", "5000"),
-		DBPath:       envDefault("DB_PATH", "data/epay.db"),
+		SiteURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("SITE_URL")), "/"),
+		AfdianUserID: strings.TrimSpace(os.Getenv("AFDIAN_USER_ID")),
+		AfdianToken:  strings.TrimSpace(os.Getenv("AFDIAN_TOKEN")),
 		AdminPass:    os.Getenv("ADMIN_PASSWORD"),
+		AfdianBase:   strings.TrimRight(envDefault("AFDIAN_API_BASE", "https://ifdian.net"), "/"),
+		Port:         envDefault("PORT", "1457"),
+		DBPath:       envDefault("DB_PATH", "data/epay.db"),
 		GlobalRate:   envDefault("GLOBAL_FEE_RATE", "6"),
-	}
-	for _, kv := range [][2]string{
-		{"SITE_URL", c.SiteURL},
-		{"AFDIAN_USER_ID", c.AfdianUserID},
-		{"AFDIAN_TOKEN", c.AfdianToken},
-		{"ADMIN_PASSWORD", c.AdminPass},
-	} {
-		if kv[1] == "" {
-			return c, fmt.Errorf("缺少必填环境变量 %s", kv[0])
-		}
-	}
-	if !strings.HasPrefix(c.SiteURL, "http://") && !strings.HasPrefix(c.SiteURL, "https://") {
-		return c, fmt.Errorf("SITE_URL 必须以 http:// 或 https:// 开头")
 	}
 	if _, err := strconv.Atoi(c.Port); err != nil {
 		return c, fmt.Errorf("PORT 不是数字")
+	}
+	if !strings.HasPrefix(c.AfdianBase, "http://") && !strings.HasPrefix(c.AfdianBase, "https://") {
+		return c, fmt.Errorf("AFDIAN_API_BASE 必须以 http:// 或 https:// 开头")
 	}
 	if _, err := parseRate(c.GlobalRate); err != nil {
 		return c, fmt.Errorf("GLOBAL_FEE_RATE 不合法: %w", err)
 	}
 	return c, nil
+}
+
+// configFromEnv 在四项必填环境变量都给了的时候，允许跳过安装向导（无人值守部署）。
+func configFromEnv(base config) (installConfig, bool) {
+	if base.SiteURL == "" || base.AfdianUserID == "" || base.AfdianToken == "" || base.AdminPass == "" {
+		return installConfig{}, false
+	}
+	return installConfig{
+		SiteURL: base.SiteURL, AfdianUserID: base.AfdianUserID,
+		AfdianToken: base.AfdianToken, AdminPass: base.AdminPass,
+		GlobalFeeRate: base.GlobalRate,
+	}, true
+}
+
+func validateInstall(ic installConfig) error {
+	for _, kv := range [][2]string{
+		{"站点地址", ic.SiteURL}, {"爱发电 user_id", ic.AfdianUserID},
+		{"爱发电 API Token", ic.AfdianToken}, {"后台密码", ic.AdminPass},
+	} {
+		if strings.TrimSpace(kv[1]) == "" {
+			return fmt.Errorf("%s 不能为空", kv[0])
+		}
+	}
+	if !strings.HasPrefix(ic.SiteURL, "http://") && !strings.HasPrefix(ic.SiteURL, "https://") {
+		return fmt.Errorf("站点地址必须以 http:// 或 https:// 开头")
+	}
+	if len(ic.AdminPass) < 6 {
+		return fmt.Errorf("后台密码至少 6 位")
+	}
+	if ic.GlobalFeeRate == "" {
+		ic.GlobalFeeRate = "6"
+	}
+	if _, err := parseRate(ic.GlobalFeeRate); err != nil {
+		return fmt.Errorf("默认手续费率不合法: %w", err)
+	}
+	return nil
+}
+
+// apply 把落库配置与运行参数合成最终 config。
+func (ic installConfig) apply(base config) config {
+	c := base
+	c.SiteURL = strings.TrimRight(strings.TrimSpace(ic.SiteURL), "/")
+	c.AfdianUserID = strings.TrimSpace(ic.AfdianUserID)
+	c.AfdianToken = strings.TrimSpace(ic.AfdianToken)
+	c.AdminPass = ic.AdminPass
+	if ic.GlobalFeeRate != "" {
+		c.GlobalRate = ic.GlobalFeeRate
+	}
+	return c
+}
+
+func (c config) newAfdian(client HTTPDoer) *afdianClient {
+	return &afdianClient{userID: c.AfdianUserID, token: c.AfdianToken, baseURL: c.AfdianBase, http: client}
 }
 
 func envDefault(key, fallback string) string {
