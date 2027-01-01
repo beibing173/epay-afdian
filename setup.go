@@ -81,20 +81,20 @@ func setupForm(siteURL string, allowSkip bool, errHTML string) string {
 		skip = `<button type="button" class="btn ghost" style="margin-top:10px" onclick="finish(true)">连接测试没过也要先装好（SETUP_ALLOW_SKIP）</button>`
 	}
 	return fmt.Sprintf(`<h1>三分钟装好</h1>
-<div class="sub">第一次启动才出现这一页。填完点「测试连接」，没问题再点「完成安装」，配置会立刻生效，不用重启容器。</div>
+<div class="sub">第一次启动才出现这一页。从上往下把带 * 的框填完，点「测试连接」，没问题再点「完成安装」，配置会立刻生效，不用重启容器。</div>
 %s
 <form id="f" autocomplete="off">
 <h2>① 站点与后台</h2>
-<div class="field"><label>站点地址（对外访问本服务的完整地址，不带末尾斜杠）</label>
+<div class="field"><label>* 站点地址（对外访问本服务的完整地址，不带末尾斜杠）</label>
 <input name="site_url" value="%s" placeholder="https://pay.example.com" required></div>
-<div class="hint">爱发电回调、收银台和给商户的跳转都基于它生成。用反代/域名时填域名，本机测试填 http://127.0.0.1:1457。</div>
-<div class="field"><label>后台登录密码（至少 6 位）</label><input name="admin_pass" type="password" placeholder="自己记牢，忘了只能删数据卷重装" required></div>
-<div class="field"><label>全局默认手续费 %%（商户可单独覆盖）</label><input name="global_fee_rate" value="6" required></div>
+<div class="hint">已经按你当前打开页面的地址自动填好了；用反代 + SSL 就保持 <code>https://你的域名</code>，本机测试才是 <code>http://127.0.0.1:1457</code>。这个框在页面最顶上，留空时点按钮会自动补上。爱发电回调、收银台和给商户的跳转都基于它生成。</div>
+<div class="field"><label>* 后台登录密码（至少 6 位）</label><input name="admin_pass" type="password" placeholder="自己记牢，忘了只能删数据卷重装" required></div>
+<div class="field"><label>* 全局默认手续费 %%（商户可单独覆盖）</label><input name="global_fee_rate" value="6" required></div>
 
 <h2>② 爱发电收款账号</h2>
 <div class="hint">在 <a href="https://ifdian.net/dashboard/dev" target="_blank">爱发电开发者后台</a> 拿这两个值，两个必须来自同一个账号；还要在后台开启「自选金额发电」。</div>
-<div class="field"><label>user_id</label><input name="afdian_user_id" placeholder="开发者后台的 user_id" required></div>
-<div class="field"><label>API Token</label><input name="afdian_token" type="password" placeholder="复制时别带空格或换行" required></div>
+<div class="field"><label>* user_id</label><input name="afdian_user_id" placeholder="开发者后台的 user_id" required></div>
+<div class="field"><label>* API Token</label><input name="afdian_token" type="password" placeholder="复制时别带空格或换行" required></div>
 
 <div id="result"></div>
 <button type="button" class="btn ghost" onclick="testConn()">① 测试连接</button>
@@ -105,20 +105,43 @@ func setupForm(siteURL string, allowSkip bool, errHTML string) string {
 function form(){return new FormData(document.getElementById('f'))}
 function show(html){document.getElementById('result').innerHTML=html}
 function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML}
+function focusField(name){
+  var el=document.querySelector('[name="'+name+'"]'); if(!el)return;
+  el.style.borderColor='#e8543f'; el.style.boxShadow='0 0 0 3px rgba(232,84,63,.15)';
+  el.scrollIntoView({behavior:'smooth',block:'center'});
+  setTimeout(function(){try{el.focus()}catch(e){}},300);
+}
+// 站点地址在页面最顶上，容易被滑过去；留空就按当前页面地址自动补，并明确告诉用户补成了什么。
+function precheck(){
+  var site=document.querySelector('[name="site_url"]'), auto='';
+  if(site&&!site.value.trim()){site.value=location.origin;auto=location.origin}
+  var need={site_url:'站点地址',admin_pass:'后台登录密码',global_fee_rate:'全局默认手续费率',afdian_user_id:'user_id',afdian_token:'API Token'};
+  for(var k in need){
+    var el=document.querySelector('[name="'+k+'"]');
+    if(!el||!el.value.trim()){
+      show('<div class="badbox"><b>❌ 表单还差东西</b><br>'+need[k]+' 不能为空，已经帮你跳到这个输入框（红框那个）。</div>');
+      focusField(k);return null;
+    }
+  }
+  return auto;
+}
 function render(d){
   var cls=d.ok?'okbox':'badbox',h='<div class="'+cls+'"><b>'+esc(d.title)+'</b><br>'+esc(d.detail);
   if(d.hints&&d.hints.length){h+='<ul>';d.hints.forEach(function(x){h+='<li>'+esc(x)+'</li>'});h+='</ul>'}
   if(d.raw){h+='<br>服务端返回：<code>'+esc(d.raw)+'</code>'}
   h+='</div>';
   if(d.warnings&&d.warnings.length){d.warnings.forEach(function(x){h+='<div class="warnbox">'+esc(x)+'</div>'})}
+  if(d.field){setTimeout(function(){focusField(d.field)},60)}
   return h;
 }
 async function testConn(){
-  show('<div class="hint">正在连爱发电，稍等…</div>');
+  var auto=precheck(); if(auto===null)return;
+  show('<div class="hint">正在连爱发电，稍等…'+(auto?'<br>已自动把站点地址补成 <code>'+esc(auto)+'</code>':'')+'</div>');
   try{var r=await fetch('/setup/test',{method:'POST',body:form()});show(render(await r.json()))}
-  catch(e){show('<div class="badbox"><b>页面请求失败</b><br>'+esc(e)+'</div>')}
+  catch(e){show('<div class="badbox"><b>页面请求失败</b><br>'+esc(e)+'<br>反代请确认 POST 请求体被原样转发到容器 1457 端口。</div>')}
 }
 async function finish(skip){
+  if(precheck()===null)return;
   var fd=form(); if(skip)fd.append('skip','1');
   show('<div class="hint">正在写入配置…</div>');
   try{
@@ -143,6 +166,7 @@ type diag struct {
 	Warnings []string `json:"warnings,omitempty"`
 	Admin    string   `json:"admin,omitempty"`
 	Webhook  string   `json:"webhook,omitempty"`
+	Field    string   `json:"field,omitempty"` // 出错时该聚焦的输入框 name
 }
 
 func netHints() []string {
@@ -256,7 +280,7 @@ func (s *server) checkSiteURL(ctx context.Context, site string) []string {
 	}
 	resp, err := s.http.Do(req)
 	if err != nil {
-		return []string{"顺手提醒：从这台机器访问 " + site + "/healthz 没成功。若是域名还没解析、反代没配好或 NAT 回环限制，属正常；但爱发电回调必须能访问到这个地址，装完记得确认。"}
+		return []string{"顺手提醒：从容器里访问 " + site + "/healthz 没成功。若用了反代 + SSL，确认反代转发到容器 1457 端口、证书有效、POST 请求体原样透传；域名未解析或 NAT 回环限制时容器内访问不到自己也属正常，但爱发电回调必须能访问到这个地址。"}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -282,9 +306,41 @@ func (s *server) setupParams(r *http.Request) (installConfig, diag, bool) {
 		ic.GlobalFeeRate = "6"
 	}
 	if err := validateInstall(ic); err != nil {
-		return ic, failDiag("❌ 表单还差东西", err.Error()), false
+		got := []string{}
+		for _, k := range []string{"site_url", "admin_pass", "global_fee_rate", "afdian_user_id", "afdian_token"} {
+			if f.Get(k) != "" {
+				got = append(got, k)
+			}
+		}
+		detail := err.Error() + "，页面已经把这个输入框标红并滚过去了。"
+		if len(got) == 0 {
+			detail += " 服务端一个字段都没收到：反代可能把 POST 请求体丢了（检查 301/302 跳转、proxy_pass 与请求体转发）。"
+		} else {
+			detail += " 服务端收到的字段：" + strings.Join(got, "、") + "（只列字段名，不含内容）。"
+		}
+		d := failDiag("❌ 表单还差东西", detail)
+		d.Field = installField(ic)
+		return ic, d, false
 	}
 	return ic, diag{}, true
+}
+
+// installField 把校验错误对应到具体输入框，前端据此滚动定位。
+func installField(ic installConfig) string {
+	switch {
+	case strings.TrimSpace(ic.SiteURL) == "", !strings.HasPrefix(ic.SiteURL, "http://") && !strings.HasPrefix(ic.SiteURL, "https://"):
+		return "site_url"
+	case ic.AdminPass == "", len(ic.AdminPass) < 6:
+		return "admin_pass"
+	case ic.AfdianUserID == "":
+		return "afdian_user_id"
+	case ic.AfdianToken == "":
+		return "afdian_token"
+	}
+	if _, err := parseRate(ic.GlobalFeeRate); err != nil {
+		return "global_fee_rate"
+	}
+	return ""
 }
 
 func failDiag(title, detail string) diag {
