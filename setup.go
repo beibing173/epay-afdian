@@ -102,7 +102,8 @@ func setupForm(siteURL string, allowSkip bool, errHTML string) string {
 %s
 </form>
 <script>
-function form(){return new FormData(document.getElementById('f'))}
+// 用 URLSearchParams 发 x-www-form-urlencoded，避免 multipart 被反代/服务端解析差异吞掉。
+function form(){return new URLSearchParams(new FormData(document.getElementById('f')))}
 function show(html){document.getElementById('result').innerHTML=html}
 function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML}
 function focusField(name){
@@ -291,7 +292,15 @@ func (s *server) checkSiteURL(ctx context.Context, site string) []string {
 }
 
 func (s *server) setupParams(r *http.Request) (installConfig, diag, bool) {
-	if err := r.ParseForm(); err != nil {
+	// 浏览器 fetch 传 FormData 时是 multipart/form-data，ParseForm 不解析它，
+	// 必须显式 ParseMultipartForm；否则用户填满了也会报「一个字段都没收到」。
+	var err error
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		err = r.ParseMultipartForm(1 << 20)
+	} else {
+		err = r.ParseForm()
+	}
+	if err != nil {
 		return installConfig{}, failDiag("请求读不了", err.Error()), false
 	}
 	f := r.PostForm
