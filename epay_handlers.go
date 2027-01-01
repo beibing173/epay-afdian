@@ -30,11 +30,18 @@ func (s *server) handleMapi(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, map[string]any{"code": -1, "msg": err.Error()})
 		return
 	}
-	cashier := s.cashierURL(o)
+	// 只给 payurl、不给 qrcode：ACG-Faka 的易支付插件在 qrcode 非空且通道有本地
+	// 收银台模板时，会把这个网址渲染成二维码让买家扫码；只返回 payurl 才会走
+	// TYPE_REDIRECT 由浏览器自动跳转。
+	payurl := s.cashierURL(o)
+	if s.store.settings().DirectJump {
+		// 跳过金额确认页，直接 302 到爱发电付款页
+		payurl = s.getConfig().SiteURL + "/pay/go?order_no=" + url.QueryEscape(o.TradeNo)
+	}
 	respondJSON(w, map[string]any{
 		"code": 1, "msg": "success",
 		"trade_no": o.TradeNo, "out_trade_no": o.OutTradeNo,
-		"payurl": cashier, "qrcode": cashier, "urlscheme": "",
+		"payurl": payurl, "urlscheme": "",
 		"money": formatYuan(o.Money), "realmoney": formatYuan(o.PayAmount),
 	})
 }

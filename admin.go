@@ -370,7 +370,10 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		rate := strings.TrimSpace(r.PostForm.Get("global_fee_rate"))
 		if _, err := parseRate(rate); err == nil {
-			_ = s.store.saveSettings(settings{GlobalFeeRate: rate})
+			_ = s.store.saveSettings(settings{
+				GlobalFeeRate: rate,
+				DirectJump:    r.PostForm.Get("direct_jump") != "",
+			})
 			msg = "已保存"
 		} else {
 			msg = "费率不合法：" + err.Error()
@@ -380,10 +383,19 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 	if msg != "" {
 		msg = `<div class="note">` + esc(msg) + `</div>`
 	}
+	checked := ""
+	if st.DirectJump {
+		checked = " checked"
+	}
 	adminPage(w, "全局设置", fmt.Sprintf(`<h1>全局设置</h1><div class="sub">商户没单独填费率时，用这里的默认值</div>%s
 <form method="post" class="formcard">全局默认手续费（%%）
 <input name="global_fee_rate" value="%s">
-<button class="btn compact" type="submit">保存</button></form>
+<button class="btn compact" type="submit">保存</button>
+<div class="note" style="margin-top:14px">
+<label style="display:flex;gap:8px;align-items:center;cursor:pointer">
+<input type="checkbox" name="direct_jump" value="1" style="width:auto;min-width:0;margin:0"%s> 下单后直接跳爱发电付款页（跳过金额确认页）</label>
+<div class="sub" style="margin-top:6px">默认关闭：商店会先自动打开本平台的金额确认页，点「去付款」再到爱发电，付完会自动带回商家页面。开启后连确认页也跳过、直接到爱发电，但付款后不会自动跳回商家（发货不受影响，异步通知照常）。</div>
+</div></form>
 <div class="note">站点地址、爱发电收款账号、API Token、后台密码由首次启动的安装引导写入数据卷，这里改不了；要重装就清空数据卷里的数据库再启动。</div>`,
-		msg, esc(st.GlobalFeeRate)))
+		msg, esc(st.GlobalFeeRate), checked))
 }

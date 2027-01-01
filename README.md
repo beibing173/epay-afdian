@@ -184,7 +184,7 @@ sign = hashlib.md5((raw + KEY).encode()).hexdigest()
 | 接口 | 说明 |
 | --- | --- |
 | `GET/POST /submit.php` | 返回收银台确认页，点「去付款」跳转爱发电 |
-| `POST /mapi.php` | 返回 `code` / `trade_no` / `payurl` / `qrcode` / `realmoney` |
+| `POST /mapi.php` | 返回 `code` / `trade_no` / `payurl` / `realmoney`（不返回 `qrcode`） |
 | `GET /api.php?act=order` | 查单，传 `pid`+`key` 与 `trade_no` 或 `out_trade_no`，`status`: 1 已支付 / 0 未支付 |
 | `GET /api.php?act=query` | 查商户余额与费率 |
 | `GET /api.php?act=refund` | 返回不支持，并登记人工处理单 |
@@ -192,6 +192,15 @@ sign = hashlib.md5((raw + KEY).encode()).hexdigest()
 | `GET /healthz` | 存活检查，返回 `{"status":"ok","installed":true}` |
 
 **异步通知**：向商户 `notify_url` 发 GET，参数含 `pid`、`trade_no`、`out_trade_no`、`type`、`name`、`money`、`trade_status=TRADE_SUCCESS`、`param`、`addtime`、`endtime`、`sign`、`sign_type=MD5`。其中 **`money` 始终是商户原订单金额**，不含手续费。商户必须返回纯文本 `success`，否则按 30s / 2min / 10min 间隔重试。**同步返回**：付款成功后跳 `return_url`，带同名签名参数；收银台会每 3 秒轮询支付状态并自动跳转。
+
+### 下单后是扫码还是自动跳转
+
+`mapi.php` **只返回 `payurl`、不返回 `qrcode`**。ACG-Faka 一类的易支付插件在 `qrcode` 非空且通道有本地收银台模板时，会把这个网址画成二维码让买家扫码；只给 `payurl` 才会走 `TYPE_REDIRECT`，由浏览器直接打开链接，不需要改商店插件的任何代码。
+
+- **默认**（后台「全局设置」不勾）：`payurl` 指向本平台的金额确认页，点「去付款」到爱发电，付款后页面轮询会自动带回商家。
+- **勾选「下单后直接跳爱发电付款页」**：`payurl` 指向 `/pay/go`，302 直达爱发电，连确认页都跳过；代价是付款后不会自动跳回商家页面（异步通知、查单、发货都不受影响）。
+
+`submit.php` 的页面跳转方式不受该开关影响，始终显示确认页。
 
 ## 目录结构
 

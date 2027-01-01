@@ -91,6 +91,7 @@ type notifyLog struct {
 
 type settings struct {
 	GlobalFeeRate string `json:"global_fee_rate"` // 默认 6
+	DirectJump    bool   `json:"direct_jump"`     // mapi 下单后直接跳爱发电，不显示确认页
 }
 
 func (m merchant) effectiveRate(global string) string {
