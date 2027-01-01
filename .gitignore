@@ -1,0 +1,6 @@
+.env
+data/
+*.db
+epay-afdian
+epay-afdian.exe
+dist/

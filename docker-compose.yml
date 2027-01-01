@@ -1,0 +1,10 @@
+services:
+  epay-afdian:
+    build: .
+    container_name: epay-afdian
+    env_file: .env
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
