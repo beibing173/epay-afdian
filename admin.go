@@ -83,8 +83,7 @@ func loginForm(err string) string {
 func adminNavHTML() string {
 	return navHTML([][2]string{
 		{"/admin/", "概览"}, {"/admin/merchants", "商户"}, {"/admin/orders", "订单"},
-		{"/admin/ledger", "账单"},
-		{"/admin/refunds", "退款登记"}, {"/admin/logs", "通知日志"},
+		{"/admin/ledger", "账单"}, {"/admin/logs", "通知日志"},
 		{"/admin/settings", "全局设置"}, {"/admin/afdian-ping", "连接检查"}, {"/admin/callbacks", "回调诊断"},
 		{"/admin/suspects", "疑似订单"}, {"/admin/runtime", "运行与备份"},
 		{"/merchant/login", "商户中心"}, {"/admin/logout", "退出"},
@@ -129,8 +128,6 @@ func (s *server) adminRouter(w http.ResponseWriter, r *http.Request) {
 		s.adminLedger(w)
 	case "/withdrawals":
 		s.adminWithdrawals(w, r)
-	case "/refunds":
-		s.adminRefunds(w, r)
 	case "/logs":
 		s.adminLogs(w)
 	case "/settings":
@@ -368,35 +365,6 @@ func (s *server) adminWithdrawals(w http.ResponseWriter, r *http.Request) {
 	adminPage(w, "历史提现登记", `<h1>历史提现登记</h1><div class="sub">提现功能已停用，这里只保留历史记录供对账</div>
 <div class="badbox"><b>提现功能已停用</b><br>钱在一个爱发电账号里，平台不做自动打款，也不再接受新的提现申请。需要结算请自行从爱发电提现后线下处理；账单见「账单」页。</div>`+
 		table([]string{"商户", "金额", "收款方式", "账号", "备注", "状态", "申请时间"}, rows))
-}
-
-func (s *server) adminRefunds(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
-		if id := r.PostForm.Get("id"); id != "" {
-			cases, _ := s.store.refundCases()
-			for _, c := range cases {
-				if c.ID == id && c.Status == "pending" {
-					c.Status = "done"
-					_ = s.store.addRefundCase(c)
-				}
-			}
-		}
-		http.Redirect(w, r, "/admin/refunds", http.StatusFound)
-		return
-	}
-	cases, _ := s.store.refundCases()
-	rows := [][]string{}
-	for _, c := range cases {
-		action := "—"
-		if c.Status == "pending" {
-			action = fmt.Sprintf(`<form method="post"><input type="hidden" name="id" value="%s"><button class="btn compact">标记已处理</button></form>`, esc(c.ID))
-		}
-		rows = append(rows, []string{esc(c.PID), esc(c.TradeNo), "¥" + formatYuan(c.Money),
-			esc(c.Reason), esc(c.Status), fmtTime(c.CreatedAt, "01-02 15:04"), action})
-	}
-	adminPage(w, "退款登记", `<h1>退款登记</h1><div class="sub">爱发电没有退款接口，这里只做人工处理记录</div>`+
-		table([]string{"商户", "平台单号", "金额", "原因", "状态", "时间", "处理"}, rows))
 }
 
 func (s *server) adminLogs(w http.ResponseWriter) {

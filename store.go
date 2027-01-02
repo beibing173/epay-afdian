@@ -27,7 +27,7 @@ func fmtTime(unix int64, layout string) string {
 	return time.Unix(unix, 0).In(cstZone).Format(layout)
 }
 
-var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals", "refunds",
+var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals",
 	"notifylogs", "callbacklogs", "suspects", "webhookevents", "runtimeevents"}
 
 type store struct{ db *bolt.DB }
@@ -317,7 +317,7 @@ func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, f
 	return credited, nil
 }
 
-// ---------- 流水 / 提现 / 退款 / 通知日志 ----------
+// ---------- 流水 / 提现 / 通知日志 ----------
 
 func (s *store) addLedger(l ledger) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
@@ -368,23 +368,6 @@ func (s *store) withdrawal(id string) (withdrawal, error) {
 		return getJSON(tx.Bucket([]byte("withdrawals")), id, &w)
 	})
 	return w, err
-}
-
-func (s *store) addRefundCase(r refundCase) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("refunds")), r.ID, r)
-	})
-}
-
-func (s *store) refundCases() ([]refundCase, error) {
-	var out []refundCase
-	err := s.db.View(func(tx *bolt.Tx) error {
-		var e error
-		out, e = listJSON[refundCase](tx.Bucket([]byte("refunds")))
-		return e
-	})
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
-	return out, err
 }
 
 func (s *store) addNotifyLog(l notifyLog) error {

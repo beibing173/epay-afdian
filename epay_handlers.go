@@ -46,7 +46,7 @@ func (s *server) handleMapi(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ---------- api.php：查单 / 商户信息 / 退款 ----------
+// ---------- api.php：查单 / 商户信息 / 退款（不支持） ----------
 
 func (s *server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	params := epayParams(r)
@@ -62,7 +62,7 @@ func (s *server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	case "query":
 		s.apiQuery(w, m)
 	case "refund":
-		s.apiRefund(w, params, m)
+		s.apiRefund(w)
 	default:
 		respondJSON(w, map[string]any{"code": -1, "msg": "不支持的操作"})
 	}
@@ -119,25 +119,9 @@ func (s *server) apiQuery(w http.ResponseWriter, m merchant) {
 	})
 }
 
-func (s *server) apiRefund(w http.ResponseWriter, p map[string]string, m merchant) {
-	var o order
-	var err error
-	if p["trade_no"] != "" {
-		o, err = s.store.orderByTradeNo(p["trade_no"])
-	} else {
-		o, err = s.store.order(m.PID, p["out_trade_no"])
-	}
-	money := o.Money
-	if err == nil && p["money"] != "" {
-		if v, e := parseCents(p["money"]); e == nil {
-			money = v
-		}
-	}
-	_ = s.store.addRefundCase(refundCase{
-		ID: newID(), PID: m.PID, TradeNo: p["trade_no"], Money: money,
-		Reason: p["reason"], Status: "pending", CreatedAt: time.Now().Unix(),
-	})
-	respondJSON(w, map[string]any{"code": -1, "msg": "该渠道不支持在线退款，已登记由管理员人工处理"})
+// 保留易支付的 act=refund 分支，但爱发电没有退款接口，直接明确返回不支持，不做任何登记。
+func (s *server) apiRefund(w http.ResponseWriter) {
+	respondJSON(w, map[string]any{"code": -1, "msg": "该渠道不支持在线退款"})
 }
 
 // ---------- 收银台 / 支付跳转 / 状态 / 同步返回 ----------

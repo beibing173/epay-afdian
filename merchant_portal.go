@@ -20,8 +20,7 @@ const merchantCookie = "epay_merchant"
 func merchantNavHTML() string {
 	return navHTML([][2]string{
 		{"/merchant/", "概览"}, {"/merchant/orders", "我的订单"},
-		{"/merchant/ledger", "账单"},
-		{"/merchant/refund", "退款登记"}, {"/merchant/logs", "通知日志"},
+		{"/merchant/ledger", "账单"}, {"/merchant/logs", "通知日志"},
 		{"/merchant/settings", "账户设置"}, {"/merchant/api", "接入信息"},
 		{"/", "首页"}, {"/merchant/logout", "退出"},
 	})
@@ -118,8 +117,8 @@ func (s *server) merchantRouter(w http.ResponseWriter, r *http.Request, m mercha
 		s.merchantLedger(w, m)
 	case "/withdraw": // 提现已停用，旧书签跳到账单
 		http.Redirect(w, r, "/merchant/ledger", http.StatusFound)
-	case "/refund":
-		s.merchantRefund(w, r, m)
+	case "/refund": // 退款登记已下线，旧书签跳回概览
+		http.Redirect(w, r, "/merchant/", http.StatusFound)
 	case "/logs":
 		s.merchantLogs(w, m)
 	case "/api":
@@ -238,51 +237,6 @@ func (s *server) merchantLedger(w http.ResponseWriter, m merchant) {
 		table([]string{"金额", "类型", "关联订单", "说明", "记账时间", "结算标记"}, rows))
 }
 
-func (s *server) merchantRefund(w http.ResponseWriter, r *http.Request, m merchant) {
-	msg := ""
-	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
-		f := r.PostForm
-		amount, err := parseCents(strings.TrimSpace(f.Get("money")))
-		no := strings.TrimSpace(f.Get("trade_no"))
-		if err != nil || amount <= 0 || no == "" {
-			msg = `<div class="badbox">平台和订单号要填全，金额填数字（元）。</div>`
-		} else {
-			// 只允许登记自己名下的订单，避免替别人提单。
-			ok := false
-			for _, o := range s.myOrders(m.PID) {
-				if o.TradeNo == no || o.OutTradeNo == no {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				msg = `<div class="badbox">这个订单号不在你名下，没法登记。</div>`
-			} else {
-				_ = s.store.addRefundCase(refundCase{ID: newID(), PID: m.PID, TradeNo: no, Money: amount,
-					Reason: strings.TrimSpace(f.Get("reason")), Status: "pending", CreatedAt: time.Now().Unix()})
-				msg = `<div class="okbox">已登记，平台会人工处理。爱发电没有退款 API，钱实际退不退由平台线下处理。</div>`
-			}
-		}
-	}
-	cases, _ := s.store.refundCases()
-	rows := [][]string{}
-	for _, c := range cases {
-		if c.PID != m.PID {
-			continue
-		}
-		rows = append(rows, []string{esc(c.TradeNo), "¥" + formatYuan(c.Money), esc(c.Reason), esc(c.Status),
-			fmtTime(c.CreatedAt, "01-02 15:04")})
-	}
-	merchantPage(w, "退款登记", `<h1>退款登记</h1>
-<div class="sub">爱发电没有退款接口，这里只做登记，平台在后台看到后线下人工处理</div>`+msg+
-		`<form method="post" class="formcard">
-订单号 <input name="trade_no" placeholder="平台单号或商户订单号"> 金额（元）<input name="money" placeholder="100.00"><br>
-原因 <input name="reason" size="40">
-<button class="btn compact" type="submit">提交登记</button></form>
-<h2>我的登记</h2>`+table([]string{"订单号", "金额", "原因", "状态", "时间"}, rows))
-}
-
 func (s *server) merchantLogs(w http.ResponseWriter, m merchant) {
 	mine := map[string]bool{}
 	for _, o := range s.myOrders(m.PID) {
@@ -325,7 +279,6 @@ func (s *server) merchantAPIInfo(w http.ResponseWriter, m merchant) {
 			{"API 下单", `<code>` + esc(site) + `/mapi.php</code>`},
 			{"订单查询", `<code>` + esc(site) + `/api.php?act=order</code>`},
 			{"商户余额", `<code>` + esc(site) + `/api.php?act=query</code>`},
-			{"退款（仅登记）", `<code>` + esc(site) + `/api.php?act=refund</code>`},
 		}))
 	merchantPage(w, "接入信息", body)
 }

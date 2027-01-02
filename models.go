@@ -81,16 +81,6 @@ type withdrawal struct {
 	HandledAt  int64  `json:"handled_at"`
 }
 
-type refundCase struct {
-	ID        string `json:"id"`
-	PID       string `json:"pid"`
-	TradeNo   string `json:"trade_no"`
-	Money     int64  `json:"money"`
-	Reason    string `json:"reason"`
-	Status    string `json:"status"` // pending / done
-	CreatedAt int64  `json:"created_at"`
-}
-
 type notifyLog struct {
 	ID        string `json:"id"`
 	OrderNo   string `json:"order_no"`
