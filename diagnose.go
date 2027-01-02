@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -19,10 +20,12 @@ func prefix(s string, n int) string {
 }
 
 func (s *server) logCallback(kind, result, detail, trade, remote string) {
-	_ = s.store.addCallbackLog(callbackLog{
+	if err := s.store.addCallbackLog(callbackLog{
 		ID: newID(), Kind: kind, Result: result, Detail: detail,
 		TradeNo: trade, Remote: remote, CreatedAt: time.Now().Unix(),
-	})
+	}); err != nil {
+		slog.Error("回调日志写入失败", "kind", kind, "trade", trade, "error", err)
+	}
 }
 
 // ---------- 后台：回调诊断 ----------
@@ -75,7 +78,7 @@ func (s *server) adminCallbacks(w http.ResponseWriter, r *http.Request) {
 	webhookURL := site + "/afdian"
 	last := "从未收到过"
 	if len(logs) > 0 {
-		last = time.Unix(logs[0].CreatedAt, 0).Format("2006-01-02 15:04:05")
+		last = fmtTime(logs[0].CreatedAt, "2006-01-02 15:04:05")
 	}
 	webhookCount := 0
 	for _, l := range logs {
@@ -108,7 +111,7 @@ func (s *server) adminCallbacks(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		rows = append(rows, []string{
-			time.Unix(l.CreatedAt, 0).Format("01-02 15:04:05"),
+			fmtTime(l.CreatedAt, "01-02 15:04:05"),
 			statusTag(l.Result), esc(l.TradeNo), esc(l.Detail), esc(l.Remote),
 		})
 	}
@@ -142,7 +145,7 @@ func (s *server) adminCallbacks(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		replayRows = append(replayRows, []string{
-			time.Unix(ev.CreatedAt, 0).Format("01-02 15:04:05"),
+			fmtTime(ev.CreatedAt, "01-02 15:04:05"),
 			esc(prefix(ev.Result, 40)), esc(prefix(strings.ReplaceAll(ev.Raw, "\n", " "), 110)), esc(ev.Remote),
 			fmt.Sprintf(`<form method="post"><input type="hidden" name="kind" value="replay"><input type="hidden" name="id" value="%s">
 <button class="btn compact" type="submit">重放</button></form>`, esc(ev.ID)),

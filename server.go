@@ -218,10 +218,13 @@ func (s *server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	ec, em := s.processWebhook(r.Context(), raw, remote)
 	// 存完整原始正文，后台可以一键重放；只保留最近 50 条。
-	_ = s.store.addWebhookEvent(webhookEvent{
+	if err := s.store.addWebhookEvent(webhookEvent{
 		ID: newID(), Raw: string(raw), Remote: remote,
 		Result: fmt.Sprintf("ec=%d %s", ec, em), CreatedAt: time.Now().Unix(),
-	})
+	}); err != nil {
+		slog.Error("原始回调正文保存失败，该次回调无法重放", "error", err)
+		s.recordEvent("error", "原始回调正文保存失败："+err.Error())
+	}
 	respondJSON(w, map[string]any{"ec": ec, "em": em})
 }
 
@@ -311,39 +314,27 @@ func (s *server) markPaid(a afdianOrder) error {
 		s.noteSuspect(a, e.Error(), "备注不匹配")
 		return e
 	}
-	if err = s.creditOrder(o, a.TradeNo); err != nil {
-		return err
-	}
-	s.resolveSuspects(a.TradeNo, "claimed")
-	return nil
+	return s.creditOrder(o, a.TradeNo)
 }
 
 // creditOrder 是入账的唯一实现：自动回调、对账补单、人工认领都走它。
+// 真正的写入在 store.creditOrderTx 的单个事务里完成，避免并发重复入账。
 func (s *server) creditOrder(o order, afdianTradeNo string) error {
 	now := time.Now().Unix()
-	o.Paid, o.PaidAt = true, now
-	o.Status = "paid"
-	o.NotifyState, o.NextNotify, o.NotifyTries = "pending", now, 0
-	o.AfdianTradeNo = afdianTradeNo
-	if err := s.store.saveOrder(o); err != nil {
-		return err
-	}
-	// 余额：记原额 + 单独手续费流水（商户承担模式才扣）
 	avail := dNAt(now, s.store.settings().settleDays())
 	m, e := s.store.merchant(o.PID)
 	if e != nil {
 		m = merchant{PID: o.PID}
+		slog.Warn("入账时找不到商户记录，按默认模式记账", "pid", o.PID)
 	}
-	_ = s.store.addLedger(ledger{
-		ID: newID(), PID: o.PID, OrderNo: o.OutTradeNo, Kind: "order",
-		Amount: o.Money, Note: "订单入账", CreatedAt: now, AvailableAt: avail,
-	})
-	if m.mode() == feeModeMerchant && o.FeeAmount > 0 {
-		_ = s.store.addLedger(ledger{
-			ID: newID(), PID: o.PID, OrderNo: o.OutTradeNo, Kind: "fee",
-			Amount: -o.FeeAmount, Note: "手续费（" + o.FeeRate + "%）",
-			CreatedAt: now, AvailableAt: avail,
-		})
+	credited, err := s.store.creditOrderTx(o, afdianTradeNo, now, avail, m.mode())
+	if err != nil {
+		slog.Error("订单入账失败", "out_trade_no", o.OutTradeNo, "error", err)
+		s.alert("入账失败", "订单 "+o.OutTradeNo+"："+err.Error())
+		return err
+	}
+	if !credited {
+		return nil // 已被别的路径入账，幂等
 	}
 	slog.Info("订单已支付", "pid", o.PID, "out_trade_no", o.OutTradeNo, "pay_amount", formatYuan(o.PayAmount))
 	return nil
@@ -358,22 +349,16 @@ func (s *server) noteSuspect(a afdianOrder, reason, source string) {
 	if o, err := s.store.orderByNo(a.CustomOrderID); err == nil {
 		pid, expect = o.PID, formatYuan(o.PayAmount)
 	}
-	_ = s.store.addSuspect(suspectCase{
+	if err := s.store.addSuspect(suspectCase{
 		ID: newID(), AfdianTradeNo: a.TradeNo, OutTradeNo: a.CustomOrderID,
 		PID: pid, Reason: source + "：" + reason, Expect: expect,
 		Got: a.TotalAmount, Remark: prefix(a.Remark, 200),
 		Status: "pending", CreatedAt: time.Now().Unix(),
-	})
-	s.logCallback("suspect", "登记疑似订单", source+"："+reason, a.TradeNo, "")
-}
-
-func (s *server) resolveSuspects(afdianTradeNo, status string) {
-	for _, c := range s.store.suspects() {
-		if c.AfdianTradeNo == afdianTradeNo && c.Status == "pending" {
-			c.Status, c.HandledAt = status, time.Now().Unix()
-			_ = s.store.addSuspect(c)
-		}
+	}); err != nil {
+		slog.Error("疑似订单登记失败", "trade", a.TradeNo, "error", err)
+		s.recordEvent("error", "疑似订单登记失败（"+a.TradeNo+"）："+err.Error())
 	}
+	s.logCallback("suspect", "登记疑似订单", source+"："+reason, a.TradeNo, "")
 }
 
 // claimSuspect 人工认领：管理员确认钱确实到了，指定对应商户订单号后强制入账。

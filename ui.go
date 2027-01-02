@@ -139,6 +139,14 @@ tbody tr:hover{background:var(--surface2)}
 .stat .k{color:var(--muted);font-size:12px;margin-bottom:6px}
 .stat .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
 .stat .v small{font-size:13px;font-weight:500;color:var(--muted)}
+.stat.todo{display:block;color:var(--text)}
+.stat.todo:hover{text-decoration:none;border-color:var(--brand);transform:translateY(-1px)}
+.stat.todo .sub{color:var(--muted);font-size:12px;margin-top:6px}
+.stat.warn{border-color:var(--danger-line);background:var(--danger-soft)}
+.advbox{margin:18px 0 4px;padding:12px 14px;border:1px solid var(--border);border-radius:14px;background:var(--surface)}
+.advbox summary{cursor:pointer;font-weight:600;color:var(--brand)}
+.advbox[open] summary{margin-bottom:6px}
+.advbox h2{margin-top:18px}
 @media(max-width:600px){.stats{grid-template-columns:repeat(2,1fr)}.stat .v{font-size:19px}}
 
 /* 收银台 */

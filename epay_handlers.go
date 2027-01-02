@@ -92,10 +92,10 @@ func (s *server) apiOrder(w http.ResponseWriter, p map[string]string, m merchant
 		"trade_no": o.TradeNo, "out_trade_no": o.OutTradeNo,
 		"pid": o.PID, "type": o.Type, "name": o.Name,
 		"money": formatYuan(o.Money), "status": status,
-		"addtime": time.Unix(o.CreatedAt, 0).Format("2006-01-02 15:04:05"),
+		"addtime": fmtTime(o.CreatedAt, "2006-01-02 15:04:05"),
 		"endtime": func() string {
 			if o.PaidAt > 0 {
-				return time.Unix(o.PaidAt, 0).Format("2006-01-02 15:04:05")
+				return fmtTime(o.PaidAt, "2006-01-02 15:04:05")
 			}
 			return ""
 		}(),

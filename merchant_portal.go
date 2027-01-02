@@ -176,7 +176,7 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 			st = "已支付"
 		}
 		rows = append(rows, []string{esc(o.OutTradeNo), esc(o.Name), "¥" + formatYuan(o.Money), "¥" + formatYuan(o.PayAmount), st,
-			time.Unix(o.CreatedAt, 0).Format("01-02 15:04")})
+			fmtTime(o.CreatedAt, "01-02 15:04")})
 	}
 	body := fmt.Sprintf(`<h1>您好，%s</h1>
 <div class="sub">商户号 <code>%s</code> · <a href="/merchant/api">查看接入信息（PID / 密钥 / 接口地址）</a></div>
@@ -216,7 +216,7 @@ func (s *server) merchantOrders(w http.ResponseWriter, m merchant) {
 		}
 		rows = append(rows, []string{esc(o.OutTradeNo), esc(o.TradeNo), esc(o.Type), esc(o.Name),
 			"¥" + formatYuan(o.Money), "¥" + formatYuan(o.FeeAmount), "¥" + formatYuan(o.PayAmount),
-			st, nt, time.Unix(o.CreatedAt, 0).Format("01-02 15:04")})
+			st, nt, fmtTime(o.CreatedAt, "01-02 15:04")})
 	}
 	merchantPage(w, "我的订单", `<h1>我的订单</h1><div class="sub">只看得到自己商户号下的订单；金额单位元，手续费按商户设置计算</div>`+
 		table([]string{"商户订单号", "平台单号", "方式", "商品", "订单金额", "手续费", "用户实付", "状态", "通知", "时间"}, rows))
@@ -231,8 +231,8 @@ func (s *server) merchantLedger(w http.ResponseWriter, m merchant) {
 			kind = l.Kind
 		}
 		rows = append(rows, []string{"¥" + formatYuan(l.Amount), kind, esc(l.OrderNo), esc(l.Note),
-			time.Unix(l.CreatedAt, 0).Format("01-02 15:04"),
-			time.Unix(l.AvailableAt, 0).Format("01-02 00:00")})
+			fmtTime(l.CreatedAt, "01-02 15:04"),
+			fmtTime(l.AvailableAt, "01-02 00:00")})
 	}
 	merchantPage(w, "账单", `<h1>账单</h1><div class="sub">订单按原额入账，手续费单独记一笔负数流水；提现功能已停用，本页仅供核对</div>`+
 		table([]string{"金额", "类型", "关联订单", "说明", "记账时间", "结算标记"}, rows))
@@ -272,7 +272,7 @@ func (s *server) merchantRefund(w http.ResponseWriter, r *http.Request, m mercha
 			continue
 		}
 		rows = append(rows, []string{esc(c.TradeNo), "¥" + formatYuan(c.Money), esc(c.Reason), esc(c.Status),
-			time.Unix(c.CreatedAt, 0).Format("01-02 15:04")})
+			fmtTime(c.CreatedAt, "01-02 15:04")})
 	}
 	merchantPage(w, "退款登记", `<h1>退款登记</h1>
 <div class="sub">爱发电没有退款接口，这里只做登记，平台在后台看到后线下人工处理</div>`+msg+
@@ -294,7 +294,7 @@ func (s *server) merchantLogs(w http.ResponseWriter, m merchant) {
 		if !mine[l.OrderNo] {
 			continue
 		}
-		rows = append(rows, []string{esc(l.OrderNo), esc(l.URL), esc(l.Result), time.Unix(l.CreatedAt, 0).Format("01-02 15:04")})
+		rows = append(rows, []string{esc(l.OrderNo), esc(l.URL), esc(l.Result), fmtTime(l.CreatedAt, "01-02 15:04")})
 	}
 	merchantPage(w, "通知日志", `<h1>通知日志</h1><div class="sub">给商户 notify_url 发异步通知的结果；失败会自动重试</div>`+
 		table([]string{"平台单号", "通知地址", "结果", "时间"}, rows))

@@ -32,10 +32,12 @@ func (s *server) notifyDue(ctx context.Context) {
 		if err := s.store.saveOrder(o); err != nil {
 			slog.Error("保存通知状态失败", "error", err)
 		}
-		_ = s.store.addNotifyLog(notifyLog{
+		if err := s.store.addNotifyLog(notifyLog{
 			ID: newID(), OrderNo: o.OutTradeNo, URL: o.NotifyURL,
 			Result: message, CreatedAt: time.Now().Unix(),
-		})
+		}); err != nil {
+			slog.Error("通知日志写入失败", "out_trade_no", o.OutTradeNo, "error", err)
+		}
 		if state != "done" {
 			slog.Warn("商户通知未完成", "out_trade_no", o.OutTradeNo, "state", state, "result", message)
 		}
@@ -64,8 +66,8 @@ func (s *server) notify(ctx context.Context, o order) (string, string) {
 		"pid": o.PID, "trade_no": o.TradeNo, "out_trade_no": o.OutTradeNo,
 		"type": o.Type, "name": o.Name, "money": formatYuan(o.Money), // 通知按原订单金额
 		"trade_status": "TRADE_SUCCESS", "param": o.Param,
-		"addtime": time.Unix(o.CreatedAt, 0).Format("2006-01-02 15:04:05"),
-		"endtime": time.Unix(o.PaidAt, 0).Format("2006-01-02 15:04:05"),
+		"addtime": fmtTime(o.CreatedAt, "2006-01-02 15:04:05"),
+		"endtime": fmtTime(o.PaidAt, "2006-01-02 15:04:05"),
 	}
 	target, err := signedURL(o.NotifyURL, params, m.Key)
 	if err != nil {

@@ -19,7 +19,13 @@ import (
 var (
 	errNotFound = errors.New("not found")
 	errExists   = errors.New("order already exists")
+	// 页面时间一律按东八区渲染，不依赖容器 TZ；与 dNAt 的结算口径保持一致。
+	cstZone = time.FixedZone("CST", 8*3600)
 )
+
+func fmtTime(unix int64, layout string) string {
+	return time.Unix(unix, 0).In(cstZone).Format(layout)
+}
 
 var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals", "refunds",
 	"notifylogs", "callbacklogs", "suspects", "webhookevents", "runtimeevents"}
@@ -249,6 +255,68 @@ func (s *store) saveOrder(o order) error {
 	})
 }
 
+// creditOrderTx 把「判重 → 标记已支付 → 写账单流水 → 关闭疑似订单」放进同一个写事务。
+// bbolt 的写事务是串行的，所以 Webhook / 定时对账 / 回调重放 / 人工认领同时到达时，
+// 只有第一个能真正入账，其余读到 cur.Paid 就直接返回，不会重复记流水或重复通知。
+// 返回 credited 表示本次是否真的入账（false 即幂等命中）。
+func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, feeMode string) (bool, error) {
+	var credited bool
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		orders := tx.Bucket([]byte("orders"))
+		key := orderKey(o.PID, o.OutTradeNo)
+		var cur order
+		if err := getJSON(orders, key, &cur); err != nil {
+			return err
+		}
+		if cur.Paid {
+			return nil // 已入账，幂等
+		}
+		cur.Paid, cur.PaidAt, cur.Status = true, now, "paid"
+		cur.NotifyState, cur.NextNotify, cur.NotifyTries = "pending", now, 0
+		cur.AfdianTradeNo = afdianTradeNo
+		if err := putJSON(orders, key, cur); err != nil {
+			return err
+		}
+		ledgers := tx.Bucket([]byte("ledger"))
+		id := newID()
+		if err := putJSON(ledgers, id, ledger{
+			ID: id, PID: cur.PID, OrderNo: cur.OutTradeNo, Kind: "order",
+			Amount: cur.Money, Note: "订单入账", CreatedAt: now, AvailableAt: avail,
+		}); err != nil {
+			return err
+		}
+		if feeMode == feeModeMerchant && cur.FeeAmount > 0 {
+			fid := newID()
+			if err := putJSON(ledgers, fid, ledger{
+				ID: fid, PID: cur.PID, OrderNo: cur.OutTradeNo, Kind: "fee",
+				Amount: -cur.FeeAmount, Note: "手续费（" + cur.FeeRate + "%）",
+				CreatedAt: now, AvailableAt: avail,
+			}); err != nil {
+				return err
+			}
+		}
+		sb := tx.Bucket([]byte("suspects"))
+		cs, err := listJSON[suspectCase](sb)
+		if err != nil {
+			return err
+		}
+		for _, c := range cs {
+			if c.AfdianTradeNo == afdianTradeNo && c.Status == "pending" {
+				c.Status, c.HandledAt = "claimed", now
+				if err := putJSON(sb, c.ID, c); err != nil {
+					return err
+				}
+			}
+		}
+		credited = true
+		return nil
+	})
+	if err != nil {
+		return false, err // 事务回滚时不能把 credited 报成成功
+	}
+	return credited, nil
+}
+
 // ---------- 流水 / 提现 / 退款 / 通知日志 ----------
 
 func (s *store) addLedger(l ledger) error {
@@ -390,7 +458,7 @@ func dNAt(paidAt int64, n int) int64 {
 	if n < 1 || n > maxSettleDays {
 		n = 1
 	}
-	loc := time.FixedZone("CST", 8*3600)
+	loc := cstZone
 	t := time.Unix(paidAt, 0).In(loc)
 	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 	return day.Add(time.Duration(n) * 24 * time.Hour).Unix()
@@ -545,7 +613,7 @@ func (s *store) backup(keep int) (string, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("epay-%s.db", time.Now().Format("20060102-150405"))
+	name := fmt.Sprintf("epay-%s.db", fmtTime(time.Now().Unix(), "20060102-150405"))
 	tmp := filepath.Join(dir, "."+name+".tmp")
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {

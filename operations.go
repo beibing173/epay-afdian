@@ -46,7 +46,7 @@ func (s *server) adminSuspects(w http.ResponseWriter, r *http.Request) {
 				esc(c.ID), esc(c.OutTradeNo))
 		}
 		rows = append(rows, []string{
-			time.Unix(c.CreatedAt, 0).Format("01-02 15:04"),
+			fmtTime(c.CreatedAt, "01-02 15:04"),
 			esc(c.AfdianTradeNo), esc(c.OutTradeNo), esc(c.PID),
 			"¥" + esc(c.Got), "¥" + esc(prefix(c.Expect, 20)),
 			esc(prefix(c.Reason, 160)), esc(prefix(c.Remark, 60)), esc(c.Status), action,
@@ -84,11 +84,11 @@ func (s *server) adminRuntime(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.store.settings()
 	lastReconcile, lastBackup := s.store.metaTime("last_reconcile"), s.store.metaTime("last_backup")
-	fmtTime := func(v int64) string {
+	fmtWhen := func(v int64) string {
 		if v == 0 {
 			return "尚未执行"
 		}
-		return time.Unix(v, 0).Format("2006-01-02 15:04:05")
+		return fmtTime(v, "2006-01-02 15:04:05")
 	}
 	backupRows := [][]string{}
 	for _, b := range s.store.backups() {
@@ -100,7 +100,7 @@ func (s *server) adminRuntime(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		eventRows = append(eventRows, []string{
-			time.Unix(e.CreatedAt, 0).Format("01-02 15:04:05"), esc(e.Kind), esc(prefix(e.Detail, 200)),
+			fmtTime(e.CreatedAt, "01-02 15:04:05"), esc(e.Kind), esc(prefix(e.Detail, 200)),
 		})
 	}
 	alertState := "未配置"
@@ -130,8 +130,8 @@ func (s *server) adminRuntime(w http.ResponseWriter, r *http.Request) {
 %s`,
 		msg, st.reconcileMinutes(), backupText(st), st.backupKeep(), esc(alertState),
 		table([]string{"项目", "值"}, [][]string{
-			{"上次自动对账", esc(fmtTime(lastReconcile))},
-			{"上次自动备份", esc(fmtTime(lastBackup))},
+			{"上次自动对账", esc(fmtWhen(lastReconcile))},
+			{"上次自动备份", esc(fmtWhen(lastBackup))},
 			{"数据库路径", `<code>` + esc(s.store.db.Path()) + `</code>`},
 		}),
 		len(backupRows),

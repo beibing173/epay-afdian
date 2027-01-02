@@ -35,7 +35,7 @@ func (s *server) alert(kind, detail string) {
 	}
 	body, _ := json.Marshal(map[string]any{
 		"kind": kind, "detail": detail, "site": s.getConfig().SiteURL,
-		"time": time.Now().Format("2006-01-02 15:04:05"),
+		"time": fmtTime(time.Now().Unix(), "2006-01-02 15:04:05"),
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

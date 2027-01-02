@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"html"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -158,6 +159,37 @@ func (s *server) adminHome(w http.ResponseWriter) {
 	}
 	st := s.store.settings()
 	paidTotal, afdianCut, merchantCredit, platformLeft := fundingSummary(os, st)
+	// 把最常用的排障动作压成三张卡：有待办就标红，点卡片直达对应页面。
+	suspectPending, notifyPending := 0, 0
+	for _, c := range s.store.suspects() {
+		if c.Status == "pending" {
+			suspectPending++
+		}
+	}
+	for _, o := range os {
+		if o.Paid && o.NotifyState == "pending" {
+			notifyPending++
+		}
+	}
+	lastBackup := s.store.metaTime("last_backup")
+	backupText, backupStale := "已关闭", false
+	if st.BackupHours > 0 {
+		backupText = "正常"
+		if lastBackup == 0 || time.Duration(time.Now().Unix()-lastBackup)*time.Second > 2*st.backupInterval() {
+			backupText, backupStale = "该备份了", true
+		}
+	}
+	warn := func(v bool) string {
+		if v {
+			return " warn"
+		}
+		return ""
+	}
+	todo := fmt.Sprintf(`<h2>待办</h2><div class="stats">
+<a class="stat todo%s" href="/admin/suspects"><div class="k">疑似订单待认领</div><div class="v">%d <small>笔</small></div><div class="sub">去认领 →</div></a>
+<a class="stat todo%s" href="/admin/logs"><div class="k">商户通知待重试</div><div class="v">%d <small>笔</small></div><div class="sub">看通知日志 →</div></a>
+<a class="stat todo%s" href="/admin/runtime"><div class="k">数据库备份</div><div class="v" style="font-size:16px">%s</div><div class="sub">运行与备份 →</div></a>
+</div>`, warn(suspectPending > 0), suspectPending, warn(notifyPending > 0), notifyPending, warn(backupStale), backupText)
 	adminPage(w, "概览", fmt.Sprintf(`<h1>概览</h1><div class="sub">全部数据都存在本地数据库里，提现功能已停用</div>
 <div class="stats">
 <div class="stat"><div class="k">商户</div><div class="v">%d <small>个</small></div></div>
@@ -166,12 +198,14 @@ func (s *server) adminHome(w http.ResponseWriter) {
 <div class="stat"><div class="k">预估爱发电抽成</div><div class="v">¥%s</div></div>
 <div class="stat"><div class="k">预估平台留存</div><div class="v">¥%s</div></div>
 </div>
+%s
 <h2>资金损耗（估算）</h2>
 %s
 <h2>收款账号</h2>
 <div class="rows"><div class="row"><span class="label">爱发电 user_id</span><span><code>%s</code></span></div></div>
 <div class="note">钱在爱发电账号里，平台只记账、不自动打款，也不再提供提现申请。抽成率按「全局设置」里你填的估算值计算，仅用于看清损耗，不等于爱发电实际结算金额。</div>`,
 		len(ms), len(os), paid, formatYuan(paidTotal), formatYuan(afdianCut), formatYuan(platformLeft),
+		todo,
 		table([]string{"环节", "金额", "说明"}, [][]string{
 			{"买家实付（含平台手续费）", "¥" + formatYuan(paidTotal), "爱发电自选金额 custom_price"},
 			{"爱发电预估抽成", "−¥" + formatYuan(afdianCut), "按 " + esc(st.AfdianFeeRate) + "% 估算，可自行改成你后台的实际费率"},
@@ -215,13 +249,16 @@ func (s *server) adminMerchants(w http.ResponseWriter, r *http.Request) {
 			if created == 0 {
 				created = time.Now().Unix()
 			}
-			_ = s.store.saveMerchant(merchant{
+			if err := s.store.saveMerchant(merchant{
 				PID: pid, Key: key, Name: f.Get("name"),
 				FeeRate: strings.TrimSpace(f.Get("fee_rate")), FeeMode: f.Get("fee_mode"),
 				RemarkRequired: f.Get("remark_required") == "on",
 				RemarkTemplate: normalizeRemarkTemplate(f.Get("remark_template")),
 				Status:         status, CreatedAt: created,
-			})
+			}); err != nil {
+				slog.Error("商户保存失败", "pid", pid, "error", err)
+				s.alert("商户保存失败", pid+"："+err.Error())
+			}
 		}
 		http.Redirect(w, r, "/admin/merchants", http.StatusFound)
 		return
@@ -297,7 +334,7 @@ func (s *server) adminOrders(w http.ResponseWriter) {
 		rows = append(rows, []string{esc(o.OutTradeNo), esc(o.PID), esc(o.Name),
 			"¥" + formatYuan(o.Money), "¥" + formatYuan(o.FeeAmount), "¥" + formatYuan(o.PayAmount),
 			"¥" + formatYuan(o.PayAmount-feeOf(o.PayAmount, rate)),
-			esc(o.FeeMode), esc(status), time.Unix(o.CreatedAt, 0).Format("01-02 15:04")})
+			esc(o.FeeMode), esc(status), fmtTime(o.CreatedAt, "01-02 15:04")})
 	}
 	adminPage(w, "订单", `<h1>订单</h1><div class="sub">最多显示最近 200 条；「预估到手」= 实付 − 爱发电预估抽成</div>`+
 		table([]string{"商户订单号", "商户", "商品", "订单金额", "手续费", "实付", "预估到手", "模式", "状态", "时间"}, rows))
@@ -311,7 +348,7 @@ func (s *server) adminLedger(w http.ResponseWriter) {
 			break
 		}
 		rows = append(rows, []string{esc(l.PID), esc(l.OrderNo), esc(l.Kind), "¥" + formatYuan(l.Amount),
-			esc(l.Note), time.Unix(l.AvailableAt, 0).Format("01-02 15:04") + " 已结算"})
+			esc(l.Note), fmtTime(l.AvailableAt, "01-02 15:04") + " 已结算"})
 	}
 	adminPage(w, "账单", fmt.Sprintf(`<h1>账单</h1><div class="sub">订单记原额，商户承担模式再单独记一条手续费扣减；D+%d 为结算标记</div>`, s.store.settings().settleDays())+
 		`<div class="note">提现功能已停用，本页只用于核对入账与结算时间，不再提供提现申请或打款操作。</div>`+
@@ -326,7 +363,7 @@ func (s *server) adminWithdrawals(w http.ResponseWriter, r *http.Request) {
 	for _, wd := range ws {
 		rows = append(rows, []string{esc(wd.PID), "¥" + formatYuan(wd.Amount), esc(wd.PayMethod),
 			esc(wd.PayAccount), esc(wd.Note), esc(wd.Status),
-			time.Unix(wd.CreatedAt, 0).Format("01-02 15:04")})
+			fmtTime(wd.CreatedAt, "01-02 15:04")})
 	}
 	adminPage(w, "历史提现登记", `<h1>历史提现登记</h1><div class="sub">提现功能已停用，这里只保留历史记录供对账</div>
 <div class="badbox"><b>提现功能已停用</b><br>钱在一个爱发电账号里，平台不做自动打款，也不再接受新的提现申请。需要结算请自行从爱发电提现后线下处理；账单见「账单」页。</div>`+
@@ -356,7 +393,7 @@ func (s *server) adminRefunds(w http.ResponseWriter, r *http.Request) {
 			action = fmt.Sprintf(`<form method="post"><input type="hidden" name="id" value="%s"><button class="btn compact">标记已处理</button></form>`, esc(c.ID))
 		}
 		rows = append(rows, []string{esc(c.PID), esc(c.TradeNo), "¥" + formatYuan(c.Money),
-			esc(c.Reason), esc(c.Status), time.Unix(c.CreatedAt, 0).Format("01-02 15:04"), action})
+			esc(c.Reason), esc(c.Status), fmtTime(c.CreatedAt, "01-02 15:04"), action})
 	}
 	adminPage(w, "退款登记", `<h1>退款登记</h1><div class="sub">爱发电没有退款接口，这里只做人工处理记录</div>`+
 		table([]string{"商户", "平台单号", "金额", "原因", "状态", "时间", "处理"}, rows))
@@ -370,7 +407,7 @@ func (s *server) adminLogs(w http.ResponseWriter) {
 		if len(result) > 120 {
 			result = result[:120] + "…"
 		}
-		rows = append(rows, []string{esc(l.OrderNo), esc(l.URL), esc(result), time.Unix(l.CreatedAt, 0).Format("01-02 15:04:05")})
+		rows = append(rows, []string{esc(l.OrderNo), esc(l.URL), esc(result), fmtTime(l.CreatedAt, "01-02 15:04:05")})
 	}
 	adminPage(w, "通知日志", `<h1>通知日志</h1><div class="sub">发给商户 notify_url 的结果，商户需返回 success</div>`+
 		table([]string{"订单号", "通知地址", "结果", "时间"}, rows))
@@ -426,13 +463,17 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 				msg = "爱发电抽成率不合法：" + err.Error()
 				break
 			}
-			_ = s.store.saveSettings(settings{
+			if err := s.store.saveSettings(settings{
 				GlobalFeeRate: rate, SettleDays: days, DirectJump: f.Get("direct_jump") != "",
 				ReconcileMin: recMin, AfdianFeeRate: afRate,
 				BackupHours: bHours, BackupKeep: bKeep, AlertWebhook: alert,
 				Announcement: announce, AnnouncementOn: f.Get("announcement_on") != "",
-			})
-			msg, msgOK = "已保存，定时任务与公告立即生效，不用重启容器", true
+			}); err != nil {
+				slog.Error("全局设置保存失败", "error", err)
+				msg = "保存失败：" + err.Error()
+			} else {
+				msg, msgOK = "已保存，定时任务与公告立即生效，不用重启容器", true
+			}
 		}
 	}
 	st := s.store.settings()
@@ -451,24 +492,11 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	adminPage(w, "全局设置", fmt.Sprintf(`<h1>全局设置</h1><div class="sub">改完立即生效，不用重启容器</div>%s
 <form method="post" class="formcard">
+<div class="sub" style="margin:0 0 10px"><b>常用</b></div>
 全局默认手续费（%%）<input name="global_fee_rate" value="%s">
 结算天数 D+<input name="settle_days" type="number" min="1" max="%d" value="%d" style="width:90px">
-爱发电预估抽成（%%）<input name="afdian_fee_rate" value="%s" style="width:80px">
 <button class="btn compact" type="submit">保存全部设置</button>
-<div class="sub" style="margin:0 0 10px">结算天数 1~%d：入账后第 N 天的零点（东八区）记为已结算，只影响之后新入账的订单；提现功能已停用，这个值只用于账单标记。爱发电抽成率按你后台的实际费率填，只用于「概览」的资金损耗估算，不影响收款。</div>
-
-<h2>回调与对账</h2>
-自动对账间隔（分钟）<input name="reconcile_min" type="number" min="1" max="%d" value="%d" style="width:80px">
-<div class="sub" style="margin:0 0 8px">1~%d 分钟，默认 5；回调漏推时靠它主动查爱发电补单。太短会更频繁调爱发电 API。</div>
-<label style="display:flex;gap:8px;align-items:center;cursor:pointer">
-<input type="checkbox" name="direct_jump" value="1" style="width:auto;min-width:0;margin:0"%s> 下单后直接跳爱发电付款页（跳过金额确认页）</label>
-<div class="sub" style="margin-top:6px">默认关闭：先自动打开本平台的金额确认页，付完自动带回商家页面；开启后连确认页也跳过，但付款后不会自动跳回商家（异步通知照常）。</div>
-
-<h2>备份与告警</h2>
-自动备份间隔（小时）<input name="backup_hours" type="number" min="0" max="%d" value="%d" style="width:80px">
-保留份数<input name="backup_keep" type="number" min="1" max="%d" value="%d" style="width:70px">
-告警 Webhook 地址<input name="alert_webhook" value="%s" size="42" placeholder="留空关闭，https://...">
-<div class="sub" style="margin:0 0 8px">填 0 关闭自动备份；启动、备份失败、对账连续失败、服务异常退出时会 POST 一条 JSON 到告警地址。备份可在「运行与备份」页手动做、也能看到历史事件。</div>
+<div class="sub" style="margin:0 0 10px">结算天数 1~%d：入账后第 N 天的零点（东八区）记为已结算，只影响之后新入账的订单；提现功能已停用，这个值只用于账单标记。</div>
 
 <h2>公告</h2>
 <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
@@ -476,11 +504,27 @@ func (s *server) adminSettings(w http.ResponseWriter, r *http.Request) {
 <textarea name="announcement" rows="3" placeholder="例如：本店仅在爱发电收款，付款后请返回商店查看订单" style="width:100%%;margin-top:8px">%s</textarea>
 <div class="sub" style="margin:0">纯文本、支持换行，最多 1000 字；会显示在首页、收银台、后台和商户中心所有页面的底部。</div>
 
+<details class="advbox"><summary>高级与运维设置（对账 / 直达 / 备份 / 告警，点开修改）</summary>
+<div class="sub" style="margin:8px 0">平时不用改；里面的项和常用项一起保存，点任意「保存全部设置」即可。</div>
+爱发电预估抽成（%%）<input name="afdian_fee_rate" value="%s" style="width:80px">
+<div class="sub" style="margin:0 0 8px">按你爱发电后台的实际费率填，只用于「概览」的资金损耗估算，不影响收款。</div>
+<h2>回调与对账</h2>
+自动对账间隔（分钟）<input name="reconcile_min" type="number" min="1" max="%d" value="%d" style="width:80px">
+<div class="sub" style="margin:0 0 8px">1~%d 分钟，默认 5；回调漏推时靠它主动查爱发电补单。太短会更频繁调爱发电 API。</div>
+<label style="display:flex;gap:8px;align-items:center;cursor:pointer">
+<input type="checkbox" name="direct_jump" value="1" style="width:auto;min-width:0;margin:0"%s> 下单后直接跳爱发电付款页（跳过金额确认页）</label>
+<div class="sub" style="margin-top:6px">默认关闭：先自动打开本平台的金额确认页，付完自动带回商家页面；开启后连确认页也跳过，但付款后不会自动跳回商家（异步通知照常）。</div>
+<h2>备份与告警</h2>
+自动备份间隔（小时）<input name="backup_hours" type="number" min="0" max="%d" value="%d" style="width:80px">
+保留份数<input name="backup_keep" type="number" min="1" max="%d" value="%d" style="width:70px">
+告警 Webhook 地址<input name="alert_webhook" value="%s" size="42" placeholder="留空关闭，https://...">
+<div class="sub" style="margin:0 0 8px">填 0 关闭自动备份；启动、备份失败、对账连续失败、服务异常退出时会 POST 一条 JSON 到告警地址。备份可在「运行与备份」页手动做、也能看到历史事件。</div>
+</details>
 <button class="btn compact" type="submit" style="margin-top:14px">保存全部设置</button>
 </form>
 <div class="note">站点地址、爱发电收款账号、API Token、后台密码由首次启动的安装引导写入数据卷，这里改不了；要重装就清空数据卷里的数据库再启动。</div>`,
-		msg, esc(st.GlobalFeeRate), maxSettleDays, st.settleDays(), esc(st.AfdianFeeRate), maxSettleDays,
+		msg, esc(st.GlobalFeeRate), maxSettleDays, st.settleDays(), maxSettleDays,
+		checked(st.AnnouncementOn), esc(st.Announcement), esc(st.AfdianFeeRate),
 		maxReconcileMinutes, st.reconcileMinutes(), maxReconcileMinutes, checked(st.DirectJump),
-		maxBackupHours, st.BackupHours, maxBackupKeep, st.backupKeep(), esc(st.AlertWebhook),
-		checked(st.AnnouncementOn), esc(st.Announcement)))
+		maxBackupHours, st.BackupHours, maxBackupKeep, st.backupKeep(), esc(st.AlertWebhook)))
 }
