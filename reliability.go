@@ -61,8 +61,8 @@ func (s *server) alert(kind, detail string) {
 func (s *server) bootNotice() {
 	st := s.store.settings()
 	s.recordEvent("boot", fmt.Sprintf("服务启动：端口 %s，站点 %s", s.getConfig().Port, s.getConfig().SiteURL))
-	s.alert("服务启动", fmt.Sprintf("容器可能刚被重建或重启；自动对账每 %d 分钟，数据库备份每 %s",
-		st.reconcileMinutes(), st.backupInterval()))
+	s.alert("服务启动", fmt.Sprintf("容器可能刚被重建或重启；自动对账每 %d 分钟，数据库备份：%s",
+		st.reconcileMinutes(), backupText(st)))
 }
 
 // tickReconcile 由 30 秒的循环调用，自己按设置里的间隔决定要不要真的对账。
@@ -88,7 +88,7 @@ func (s *server) tickBackup() {
 	if last > 0 && now.Sub(time.Unix(last, 0)) < st.backupInterval() {
 		return
 	}
-	s.store.setMetaTime("last_backup", now.Unix())
+
 	path, err := s.store.backup(st.backupKeep())
 	if err != nil {
 		s.recordEvent("error", "自动备份失败："+err.Error())
@@ -96,6 +96,7 @@ func (s *server) tickBackup() {
 		slog.Error("自动备份失败", "error", err)
 		return
 	}
+	s.store.setMetaTime("last_backup", time.Now().Unix())
 	s.recordEvent("backup", "自动备份 "+filepath.Base(path))
 }
 

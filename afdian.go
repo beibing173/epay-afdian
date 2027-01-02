@@ -181,11 +181,11 @@ func extractRemark(raw json.RawMessage) string {
 	return ""
 }
 
-// checkout 生成爱发电「自选金额发电」链接；custom_order_id 即商户订单号。
+// checkout 生成爱发电「自选金额发电」链接；新单使用平台单号，保留旧订单原有引用。
 func (a *afdianClient) checkout(o order) string {
 	q := url.Values{
 		"user_id":         {a.userID},
-		"custom_order_id": {o.OutTradeNo},
+		"custom_order_id": {o.paymentRef()},
 		"custom_price":    {formatYuan(o.PayAmount)},
 		"month":           {"1"},
 	}
@@ -211,5 +211,9 @@ func parseCents(s string) (int64, error) {
 			return 0, fmt.Errorf("invalid amount")
 		}
 	}
-	return strconv.ParseInt(digits, 10, 64)
+	amount, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || amount > maxAmount {
+		return 0, fmt.Errorf("amount out of range")
+	}
+	return amount, nil
 }

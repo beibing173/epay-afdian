@@ -2,7 +2,9 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ type config struct {
 	AfdianBase   string // 爱发电 API 根地址，默认 https://ifdian.net
 	Port         string
 	DBPath       string
+	AdminHash    string
 	AdminPass    string
 	GlobalRate   string
 }
@@ -29,7 +32,8 @@ type installConfig struct {
 	SiteURL       string `json:"site_url"`
 	AfdianUserID  string `json:"afdian_user_id"`
 	AfdianToken   string `json:"afdian_token"`
-	AdminPass     string `json:"admin_pass"`
+	AdminPass     string `json:"admin_pass,omitempty"`
+	AdminHash     string `json:"admin_hash,omitempty"`
 	GlobalFeeRate string `json:"global_fee_rate"`
 	InstalledAt   int64  `json:"installed_at"`
 }
@@ -47,10 +51,10 @@ func baseConfig() (config, error) {
 		DBPath:       envDefault("DB_PATH", "data/epay.db"),
 		GlobalRate:   envDefault("GLOBAL_FEE_RATE", "6"),
 	}
-	if _, err := strconv.Atoi(c.Port); err != nil {
-		return c, fmt.Errorf("PORT 不是数字")
+	if port, err := strconv.Atoi(c.Port); err != nil || port < 1 || port > 65535 {
+		return c, fmt.Errorf("PORT 必须在 1~65535 之间")
 	}
-	if !strings.HasPrefix(c.AfdianBase, "http://") && !strings.HasPrefix(c.AfdianBase, "https://") {
+	if !validBaseURL(c.AfdianBase) {
 		return c, fmt.Errorf("AFDIAN_API_BASE 必须以 http:// 或 https:// 开头")
 	}
 	if _, err := parseRate(c.GlobalRate); err != nil {
@@ -71,6 +75,11 @@ func configFromEnv(base config) (installConfig, bool) {
 	}, true
 }
 
+func validBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
+}
+
 func validateInstall(ic installConfig) error {
 	for _, kv := range [][2]string{
 		{"站点地址", ic.SiteURL}, {"爱发电 user_id", ic.AfdianUserID},
@@ -80,7 +89,7 @@ func validateInstall(ic installConfig) error {
 			return fmt.Errorf("%s 不能为空", kv[0])
 		}
 	}
-	if !strings.HasPrefix(ic.SiteURL, "http://") && !strings.HasPrefix(ic.SiteURL, "https://") {
+	if !validBaseURL(ic.SiteURL) {
 		return fmt.Errorf("站点地址必须以 http:// 或 https:// 开头")
 	}
 	if len(ic.AdminPass) < 6 {
@@ -101,7 +110,8 @@ func (ic installConfig) apply(base config) config {
 	c.SiteURL = strings.TrimRight(strings.TrimSpace(ic.SiteURL), "/")
 	c.AfdianUserID = strings.TrimSpace(ic.AfdianUserID)
 	c.AfdianToken = strings.TrimSpace(ic.AfdianToken)
-	c.AdminPass = ic.AdminPass
+	c.AdminPass = ""
+	c.AdminHash = ic.AdminHash
 	if ic.GlobalFeeRate != "" {
 		c.GlobalRate = ic.GlobalFeeRate
 	}
@@ -125,6 +135,11 @@ func parseRate(s string) (int64, error) {
 	if s == "" || strings.HasPrefix(s, "-") {
 		return 0, fmt.Errorf("费率不能为空或负数")
 	}
+	for _, ch := range s {
+		if ch != '.' && (ch < '0' || ch > '9') {
+			return 0, fmt.Errorf("费率格式不对")
+		}
+	}
 	parts := strings.Split(s, ".")
 	if len(parts) > 2 || parts[0] == "" {
 		return 0, fmt.Errorf("费率格式不对")
@@ -144,12 +159,19 @@ func parseRate(s string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return whole*100 + f, nil
+	rate := whole*100 + f
+	if rate > 10000 {
+		return 0, fmt.Errorf("费率须在 0~100 之间")
+	}
+	return rate, nil
 }
+
+// 给最高 100% 的加价留出空间。手续费拆分计算，防止先乘再除溢出。
+const maxAmount = math.MaxInt64 / 2
 
 // feeOf 按万分比计算手续费（四舍五入到分）。
 func feeOf(money int64, rate10000 int64) int64 {
-	return (money*rate10000 + 5000) / 10000
+	return money/10000*rate10000 + (money%10000*rate10000+5000)/10000
 }
 
 func formatYuan(cents int64) string {

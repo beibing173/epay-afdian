@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -42,7 +44,11 @@ func main() {
 	}
 
 	// 已装好就读落库配置；没装过但环境变量给全了，就无人值守跳过向导。
-	ic, installed := st.installConfig()
+	ic, installed, err := st.installConfig()
+	if err != nil {
+		slog.Error("读取安装配置失败", "error", err)
+		os.Exit(1)
+	}
 	if !installed {
 		if fromEnv, ok := configFromEnv(base); ok {
 			if err = validateInstall(fromEnv); err != nil {
@@ -50,11 +56,11 @@ func main() {
 				os.Exit(1)
 			}
 			fromEnv.InstalledAt = time.Now().Unix()
-			if err = st.saveInstallConfig(fromEnv); err != nil {
+			if err = st.saveInstallConfig(&fromEnv); err != nil {
 				slog.Error("保存预置配置失败", "error", err)
 				os.Exit(1)
 			}
-			_ = st.saveSettings(settings{GlobalFeeRate: fromEnv.GlobalFeeRate})
+
 			ic, installed = fromEnv, true
 			slog.Info("检测到环境变量预置配置，跳过安装向导")
 		}
@@ -67,37 +73,42 @@ func main() {
 	client := &http.Client{Timeout: 15 * time.Second}
 	s := &server{
 		cfg: cfg, store: st, http: client, webhookKey: webhookKey,
-		afdian: cfg.newAfdian(client),
+		callbackHTTP: outboundClient(os.Getenv("NOTIFY_ALLOW_PRIVATE") == "1"),
+		afdian:       cfg.newAfdian(client),
 	}
 	s.installed.Store(installed)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// 没安装时不跑任何后台任务，避免空凭证去打扰爱发电。
-	go loop(ctx, 15*time.Second, func(c context.Context) {
-		if s.installed.Load() {
-			s.notifyDue(c)
-		}
-	})
-	// 30 秒醒一次检查该不该跑，间隔从落库设置读，改设置无需重启容器。
-	go loop(ctx, 30*time.Second, func(c context.Context) {
-		if !s.installed.Load() {
-			return
-		}
-		s.tickReconcile(c)
-		s.tickBackup()
-	})
+	var workers sync.WaitGroup
+	start := func(fn func()) {
+		workers.Add(1)
+		go func() { defer workers.Done(); fn() }()
+	}
+	schedule := func(interval time.Duration, fn func(context.Context)) {
+		start(func() {
+			loop(ctx, interval, func(c context.Context) {
+				if s.installed.Load() {
+					fn(c)
+				}
+			})
+		})
+	}
+	schedule(15*time.Second, s.notifyDue)
+	schedule(30*time.Second, s.tickReconcile)
+	schedule(30*time.Second, func(context.Context) { s.tickBackup() })
 
-	srv := &http.Server{Addr: ":" + cfg.Port, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-	}()
-
+	srv := &http.Server{
+		Addr:              net.JoinHostPort(os.Getenv("BIND_HOST"), cfg.Port),
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       20 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	if installed {
-		go s.bootNotice()
+		start(s.bootNotice)
 		slog.Info("易支付兼容服务已启动",
 			"port", cfg.Port, "site_url", cfg.SiteURL,
 			"admin", cfg.SiteURL+"/admin/", "webhook", cfg.SiteURL+"/afdian")
@@ -105,9 +116,24 @@ func main() {
 		slog.Info("等待完成安装引导", "port", cfg.Port,
 			"setup", "http://127.0.0.1:"+cfg.Port+"/setup")
 	}
-	if err = srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe() }()
+	select {
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if e := srv.Shutdown(shutdown); e != nil {
+			_ = srv.Close()
+		}
+		cancel()
+		err = <-done
+	case err = <-done:
+		stop()
+	}
+	workers.Wait()
+	if err != nil && err != http.ErrServerClosed {
 		slog.Error("服务异常退出", "error", err)
 		s.alert("服务异常退出", err.Error())
+		st.close()
 		os.Exit(1)
 	}
 }

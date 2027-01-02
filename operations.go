@@ -19,15 +19,15 @@ func (s *server) adminSuspects(w http.ResponseWriter, r *http.Request) {
 		id := f.Get("id")
 		switch f.Get("action") {
 		case "claim":
-			if err := s.claimSuspect(id, f.Get("out_trade_no")); err != nil {
+			if err := s.claimSuspect(id, f.Get("trade_no"), f.Get("override") == "on"); err != nil {
 				msg = `<div class="badbox">认领失败：` + esc(err.Error()) + `</div>`
 			} else {
 				msg = `<div class="okbox">已人工认领并入账，商户 notify_url 会自动收到通知。</div>`
 			}
 		case "ignore":
-			if c, err := s.store.suspect(id); err == nil && c.Status == "pending" {
-				c.Status, c.HandledAt = "ignored", time.Now().Unix()
-				_ = s.store.addSuspect(c)
+			if err := s.store.ignoreSuspect(id); err != nil {
+				msg = "<div class=badbox>" + esc(err.Error()) + "</div>"
+			} else {
 				msg = `<div class="note">已忽略。</div>`
 			}
 		}
@@ -35,15 +35,15 @@ func (s *server) adminSuspects(w http.ResponseWriter, r *http.Request) {
 	rows := [][]string{}
 	pending := 0
 	for _, c := range s.store.suspects() {
-		action := "—"
+		action := esc(c.ClaimedTradeNo)
 		if c.Status == "pending" {
 			pending++
-			action = fmt.Sprintf(`<form method="post" style="white-space:nowrap">
+			action = fmt.Sprintf(`<form method="post" class="claim">
 <input type="hidden" name="id" value="%s">
-<input name="out_trade_no" value="%s" placeholder="商户订单号" style="width:150px;display:inline-block">
+<input name="trade_no" placeholder="平台单号 EP…" aria-label="认领平台单号"><label><input type="checkbox" name="override">已核实金额差异，仍按原单入账</label>
 <button class="btn compact" name="action" value="claim">认领入账</button>
 <button class="btn compact ghost" name="action" value="ignore">忽略</button></form>`,
-				esc(c.ID), esc(c.OutTradeNo))
+				esc(c.ID))
 		}
 		rows = append(rows, []string{
 			fmtTime(c.CreatedAt, "01-02 15:04"),
@@ -54,12 +54,12 @@ func (s *server) adminSuspects(w http.ResponseWriter, r *http.Request) {
 	}
 	top := ""
 	if pending == 0 {
-		top = `<div class="okbox"><b>✅ 目前没有待处理的疑似订单</b><br>金额、备注、订单号对不上的付款会自动登记到这里，不会默默丢掉。</div>`
+		top = `<div class="okbox"><b>目前没有待处理的疑似订单</b><br>系统会记录金额、备注或单号不匹配的付款。</div>`
 	} else {
-		top = fmt.Sprintf(`<div class="badbox"><b>⚠️ 有 %d 笔付款没对上号</b><br>核对爱发电后台确认钱确实到账后，在「操作」列填上对应的商户订单号点「认领入账」；认领会绕过金额/备注校验直接入账并通知商户，请务必先核实。</div>`, pending)
+		top = fmt.Sprintf(`<div class="badbox"><b>%d 笔付款待认领</b><br>确认爱发电到账后，从<a href="/admin/orders">订单页</a>复制平台单号，展开记录进行认领。人工认领跳过备注校验，金额不符时需另行确认。</div>`, pending)
 	}
-	adminPage(w, "疑似订单", `<h1>疑似订单</h1><div class="sub">自动对不上号的付款单独列出来，由人核对后认领</div>`+msg+top+
-		`<div class="note">常见原因：买家在爱发电自选金额页改了金额、备注确认开着但备注没填对、付款没走本平台收银台导致 custom_order_id 丢失。已入账的订单会自动把对应疑似单标为 claimed。</div>`+
+	adminPage(w, "疑似订单", `<h1>疑似订单</h1><div class="sub">核实收款金额与订单归属后，再进行人工认领。</div>`+msg+top+
+		`<div class="note">常见原因：买家在爱发电自选金额页改了金额、备注确认开着但备注没填对、付款没走本平台收银台导致 custom_order_id 丢失。入账后自动标记为已认领。</div>`+
 		table([]string{"时间", "爱发电订单号", "custom_order_id", "商户", "爱发电金额", "本地期望", "不匹配原因", "备注", "状态", "操作"}, rows))
 }
 
@@ -107,7 +107,7 @@ func (s *server) adminRuntime(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(st.AlertWebhook) != "" {
 		alertState = "已配置（启动、备份失败、对账连续失败、服务异常退出时推送）"
 	}
-	adminPage(w, "运行与备份", fmt.Sprintf(`<h1>运行与备份</h1><div class="sub">数据库是单机单文件，这里的备份和告警就是兜底</div>%s
+	adminPage(w, "运行与备份", fmt.Sprintf(`<h1>运行与备份</h1><div class="sub">查看任务执行时间、数据库快照和服务事件。</div>%s
 <div class="stats">
 <div class="stat"><div class="k">自动对账</div><div class="v">%d<small> 分钟</small></div></div>
 <div class="stat"><div class="k">自动备份</div><div class="v">%s</div></div>
@@ -117,13 +117,13 @@ func (s *server) adminRuntime(w http.ResponseWriter, r *http.Request) {
 <h2>当前状态</h2>
 %s
 <h2>手动操作</h2>
-<div class="formcard">
-<form method="post" style="display:inline-block;margin-right:12px"><input type="hidden" name="action" value="backup">
+<div class="formcard actions">
+<form method="post" ><input type="hidden" name="action" value="backup">
 <button class="btn compact" type="submit">立即备份数据库</button></form>
-<form method="post" style="display:inline-block"><input type="hidden" name="action" value="alert_test">
+<form method="post" ><input type="hidden" name="action" value="alert_test">
 <button class="btn compact ghost" type="submit">发一条测试告警</button></form>
 </div>
-<div class="note">备份放在数据卷的 <code>backups/</code> 目录（和 epay.db 同层），容器重建不会丢；真正的灾难恢复还要把数据卷单独拷到别处。改间隔、保留份数和告警地址去「全局设置」。</div>
+<div class="note">快照保存在数据库同级的 <code>backups/</code> 目录，请定期另存到其他设备。<a href="/admin/settings">调整备份与告警设置</a></div>
 <h2>已有备份（%d）</h2>
 %s
 <h2>最近运行事件</h2>

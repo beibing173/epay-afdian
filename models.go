@@ -32,9 +32,11 @@ type merchant struct {
 }
 
 type order struct {
-	OutTradeNo    string `json:"out_trade_no"`    // 易支付商户订单号，同时作为爱发电 custom_order_id
-	TradeNo       string `json:"trade_no"`        // 本平台订单号
-	AfdianTradeNo string `json:"afdian_trade_no"` // 爱发电订单号
+	PaymentRef    string `json:"payment_ref,omitempty"` // 新订单用平台单号，旧订单留空
+	Received      int64  `json:"received,omitempty"`    // 人工认领时实际收到的金额
+	OutTradeNo    string `json:"out_trade_no"`          // 易支付商户订单号，仅在商户内唯一
+	TradeNo       string `json:"trade_no"`              // 本平台订单号
+	AfdianTradeNo string `json:"afdian_trade_no"`       // 爱发电订单号
 	PID           string `json:"pid"`
 	Type          string `json:"type"` // alipay / wxpay ...(不参与渠道选择)
 	Name          string `json:"name"`
@@ -56,6 +58,20 @@ type order struct {
 	NotifyTries   int    `json:"notify_tries"`
 	CreatedAt     int64  `json:"created_at"`
 	PaidAt        int64  `json:"paid_at"`
+}
+
+func (o order) paymentRef() string {
+	if o.PaymentRef != "" {
+		return o.PaymentRef
+	}
+	return o.OutTradeNo
+}
+
+func (o order) received() int64 {
+	if o.Received > 0 {
+		return o.Received
+	}
+	return o.PayAmount
 }
 
 type ledger struct {
@@ -82,6 +98,8 @@ type withdrawal struct {
 }
 
 type notifyLog struct {
+	PID       string `json:"pid,omitempty"`
+	TradeNo   string `json:"trade_no,omitempty"`
 	ID        string `json:"id"`
 	OrderNo   string `json:"order_no"`
 	URL       string `json:"url"`
@@ -208,17 +226,18 @@ type callbackLog struct {
 // suspectCase：金额、备注、订单号等条件对不上的付款，单独列出来等人认领，
 // 不再只是往日志里写一行然后被忽略。
 type suspectCase struct {
-	ID            string `json:"id"`
-	AfdianTradeNo string `json:"afdian_trade_no"`
-	OutTradeNo    string `json:"out_trade_no"`
-	PID           string `json:"pid"`
-	Reason        string `json:"reason"`
-	Expect        string `json:"expect"`
-	Got           string `json:"got"`
-	Remark        string `json:"remark"`
-	Status        string `json:"status"` // pending / claimed / ignored
-	CreatedAt     int64  `json:"created_at"`
-	HandledAt     int64  `json:"handled_at"`
+	ClaimedTradeNo string `json:"claimed_trade_no,omitempty"`
+	ID             string `json:"id"`
+	AfdianTradeNo  string `json:"afdian_trade_no"`
+	OutTradeNo     string `json:"out_trade_no"`
+	PID            string `json:"pid"`
+	Reason         string `json:"reason"`
+	Expect         string `json:"expect"`
+	Got            string `json:"got"`
+	Remark         string `json:"remark"`
+	Status         string `json:"status"` // pending / claimed / ignored
+	CreatedAt      int64  `json:"created_at"`
+	HandledAt      int64  `json:"handled_at"`
 }
 
 // webhookEvent 存完整的原始回调正文，便于后台一键重放。
