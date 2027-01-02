@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
@@ -56,7 +57,7 @@ func epaySign(params map[string]string, key string) string {
 }
 
 func verifyEpaySign(params map[string]string, key, sign string) bool {
-	if sign == "" || !strings.EqualFold(sign, epaySign(params, key)) {
+	if sign == "" || !hmac.Equal([]byte(strings.ToLower(sign)), []byte(epaySign(params, key))) {
 		return false
 	}
 	return true
@@ -68,7 +69,10 @@ func signedURL(target string, params map[string]string, key string) (string, err
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", fmt.Errorf("回调地址不合法")
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("回调地址参数格式错误")
+	}
 	for k, v := range params {
 		q.Set(k, v)
 	}

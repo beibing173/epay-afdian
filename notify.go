@@ -7,39 +7,54 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
 // notifyDue 把已支付订单按易支付格式通知商户，失败按间隔重试。
 func (s *server) notifyDue(ctx context.Context) {
-	orders, err := s.store.orders()
-	if err != nil {
-		slog.Error("读取订单失败", "error", err)
+	if !s.notifying.CompareAndSwap(false, true) {
 		return
 	}
+	defer s.notifying.Store(false)
+	orders, err := s.store.dueOrders(time.Now().Unix())
+	if err != nil {
+		slog.Error("读取通知队列失败", "error", err)
+		return
+	}
+	if len(orders) == 0 {
+		return
+	}
+	jobs := make(chan order)
+	var wg sync.WaitGroup
+	for i := 0; i < min(4, len(orders)); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for o := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				state, message := s.notify(ctx, o)
+				if ctx.Err() != nil && state != "done" {
+					return
+				}
+				if err := s.store.finishNotify(o, state, message); err != nil {
+					s.alert("保存通知状态失败", o.TradeNo+"："+err.Error())
+				}
+				if state != "done" {
+					slog.Warn("商户通知未完成", "trade_no", o.TradeNo, "state", state)
+				}
+			}
+		}()
+	}
+	defer wg.Wait()
+	defer close(jobs)
 	for _, o := range orders {
-		if ctx.Err() != nil {
+		select {
+		case jobs <- o:
+		case <-ctx.Done():
 			return
-		}
-		if !o.Paid || o.NotifyState != "pending" || o.NextNotify > time.Now().Unix() {
-			continue
-		}
-		state, message := s.notify(ctx, o)
-		o.NotifyState, o.NotifyTries = state, o.NotifyTries+1
-		if state == "pending" {
-			o.NextNotify = time.Now().Unix() + backoff(o.NotifyTries)
-		}
-		if err := s.store.saveOrder(o); err != nil {
-			slog.Error("保存通知状态失败", "error", err)
-		}
-		if err := s.store.addNotifyLog(notifyLog{
-			ID: newID(), OrderNo: o.OutTradeNo, URL: o.NotifyURL,
-			Result: message, CreatedAt: time.Now().Unix(),
-		}); err != nil {
-			slog.Error("通知日志写入失败", "out_trade_no", o.OutTradeNo, "error", err)
-		}
-		if state != "done" {
-			slog.Warn("商户通知未完成", "out_trade_no", o.OutTradeNo, "state", state, "result", message)
 		}
 	}
 }
@@ -79,12 +94,15 @@ func (s *server) notify(ctx context.Context, o order) (string, string) {
 	if err != nil {
 		return "stopped", "构造通知请求失败"
 	}
-	resp, err := s.http.Do(req)
+	resp, err := s.notifyClient().Do(req)
 	if err != nil {
-		return "pending", "通知请求失败: " + err.Error()
+		return "pending", fmt.Sprintf("通知请求失败（%T），请检查地址、网络与证书", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<10)+1))
+	if err != nil || len(body) > 4<<10 {
+		return "pending", "响应读取失败或超过 4 KB"
+	}
 	text := strings.TrimSpace(string(body))
 	if resp.StatusCode == http.StatusOK && strings.EqualFold(text, "success") {
 		return "done", "success"
@@ -92,62 +110,64 @@ func (s *server) notify(ctx context.Context, o order) (string, string) {
 	return "pending", "HTTP " + resp.Status + " / " + text
 }
 
-// reconcile 定时用爱发电 API 全量对账，兜住漏掉的 Webhook。
+// 每轮先看最新一页，再从持久化的页码继续。限制单轮开销，不永久跳过深页。
 func (s *server) reconcile(ctx context.Context) {
-	orders, err := s.store.orders()
-	if err != nil {
+	if !s.reconciling.CompareAndSwap(false, true) {
 		return
 	}
-	pending := map[string]order{}
-	for _, o := range orders {
-		if !o.Paid {
-			pending[o.OutTradeNo] = o
-		}
+	defer s.reconciling.Store(false)
+	pending, err := s.store.pendingRefs()
+	if err != nil {
+		s.alert("读取待对账订单失败", err.Error())
+		return
 	}
 	if len(pending) == 0 {
 		return
 	}
-	for page := 1; page <= 20; page++ {
+	start := int(s.store.metaTime("reconcile_page"))
+	page := 1
+	for count := 0; count < 20; count++ {
+		if count > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
 		list, total, err := s.afdianClient().query(ctx, map[string]int{"page": page})
 		if err != nil {
 			s.logCallback("reconcile", "对账查单失败", fmt.Sprintf("第 %d 页：%v", page, err), "", "")
-			slog.Warn("对账查单失败", "page", page, "error", err)
 			if s.reconcileFails.Add(1) == 3 {
-				s.alert("对账连续失败", "爱发电查单接口连续 3 次报错："+err.Error())
+				s.alert("对账连续失败", "爱发电查单连续 3 轮报错："+err.Error())
 			}
 			return
 		}
-		s.reconcileFails.Store(0)
 		for _, a := range list {
 			if ctx.Err() != nil {
 				return
 			}
-			o, ok := pending[a.CustomOrderID]
-			if !ok || a.Status != 2 {
+			if a.Status != 2 || !pending[a.CustomOrderID] {
 				continue
 			}
-			got, e := parseCents(a.TotalAmount)
-			if e != nil || got != o.PayAmount {
-				s.logCallback("reconcile", "对账金额不匹配", fmt.Sprintf("订单 %s 期望 ¥%s，爱发电 ¥%s", o.OutTradeNo, formatYuan(o.PayAmount), a.TotalAmount), a.TradeNo, "")
-				s.noteSuspect(a, fmt.Sprintf("期望 ¥%s，爱发电 ¥%s", formatYuan(o.PayAmount), a.TotalAmount), "对账金额不匹配")
-				slog.Warn("对账金额不匹配，跳过", "order", o.OutTradeNo)
-				continue
-			}
-			if e = s.markPaid(a); e != nil {
-				s.logCallback("reconcile", "对账入账被拒", fmt.Sprintf("订单 %s：%v", o.OutTradeNo, e), a.TradeNo, "")
-				slog.Warn("对账入账被拒", "order", o.OutTradeNo, "error", e)
+			if err := s.markPaid(a); err != nil {
+				s.logCallback("reconcile", "对账入账被拒", fmt.Sprintf("订单 %s：%v", a.CustomOrderID, err), a.TradeNo, "")
 			} else {
-				s.logCallback("reconcile", "对账补单成功", "订单 "+o.OutTradeNo+" 漏掉的回调已补上", a.TradeNo, "")
+				s.logCallback("reconcile", "对账已处理", "订单 "+a.CustomOrderID, a.TradeNo, "")
 				delete(pending, a.CustomOrderID)
 			}
 		}
+		next := page + 1
+		if page == 1 && start > 2 && start <= total {
+			next = start
+		}
 		if page >= total || len(pending) == 0 {
-			return
+			next = 1
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
+		s.store.setMetaTime("reconcile_page", int64(next))
+		if next == 1 {
+			break
 		}
+		page = next
 	}
+	s.reconcileFails.Store(0)
 }

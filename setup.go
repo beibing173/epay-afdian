@@ -15,18 +15,15 @@ import (
 	"time"
 )
 
-const setupCSS = `.shell{max-width:680px}
-`
-
 func setupPage(w http.ResponseWriter, title, body string) {
-	renderPage(w, title, "", setupCSS, body)
+	renderPage(w, title, "", "setup", body)
 }
 
 func (s *server) registerSetup(mux *http.ServeMux) {
 	mux.HandleFunc("/setup", func(w http.ResponseWriter, r *http.Request) {
 		if s.installed.Load() {
-			setupPage(w, "已经装好了", `<h1>已经装好了 ✅</h1><div class="sub">这台服务已经完成初始化，不需要再装一次。</div>
-<div class="okbox">去 <a href="/admin/">管理后台</a> 建商户吧。想改配置就进后台，或者在启动时用环境变量覆盖。</div>`)
+			setupPage(w, "安装完成", `<h1>安装完成</h1><div class="sub">这台服务已经完成初始化，不需要再装一次。</div>
+<div class="okbox">去 <a href="/admin/">管理后台</a> 建商户吧。已保存的安装配置不受启动环境变量覆盖。</div>`)
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -57,29 +54,25 @@ func guessSiteURL(r *http.Request) string {
 func setupForm(siteURL string, allowSkip bool, errHTML string) string {
 	skip := ""
 	if allowSkip {
-		skip = `<button type="button" class="btn ghost block" style="margin-top:10px" onclick="finish(true)">连接测试没过也要先装好（SETUP_ALLOW_SKIP）</button>`
+		skip = `<button type="button" class="btn ghost block" style="margin-top:10px" onclick="finish(true)">跳过连接测试并安装</button>`
 	}
-	return fmt.Sprintf(`<div class="payhead"><div class="payicon">✦</div><h1>三分钟装好</h1>
-<div class="sub">第一次启动才出现这一页。填完点「测试连接」，没问题再点「完成安装」，配置立刻生效，不用重启容器。</div></div>
-<div class="steps"><div class="step"><b>①</b>填写配置</div><div class="step"><b>②</b>测试连接</div><div class="step"><b>③</b>完成安装</div></div>
-%s
-<form id="f" autocomplete="off">
-<div class="section">① 站点与后台</div>
-<div class="field"><label>* 站点地址（对外访问本服务的完整地址，不带末尾斜杠）</label>
-<input name="site_url" value="%s" placeholder="https://pay.example.com" required></div>
-<div class="hint">已经按你当前打开页面的地址自动填好了；用反代 + SSL 就保持 <code>https://你的域名</code>，本机测试才是 <code>http://127.0.0.1:1457</code>。这个框在页面最顶上，留空时点按钮会自动补上。爱发电回调、收银台和给商户的跳转都基于它生成。</div>
-<div class="field"><label>* 后台登录密码（至少 6 位）</label><input name="admin_pass" type="password" placeholder="自己记牢，忘了只能删数据卷重装" required></div>
-<div class="field"><label>* 全局默认手续费 %%（商户可单独覆盖）</label><input name="global_fee_rate" value="6" required></div>
-
-<div class="section">② 爱发电收款账号</div>
-<div class="hint">在 <a href="https://ifdian.net/dashboard/dev" target="_blank">爱发电开发者后台</a> 拿这两个值，两个必须来自同一个账号；还要在后台开启「自选金额发电」。</div>
-<div class="field"><label>* user_id</label><input name="afdian_user_id" placeholder="开发者后台的 user_id" required></div>
-<div class="field"><label>* API Token</label><input name="afdian_token" type="password" placeholder="复制时别带空格或换行" required></div>
-
-<div id="result"></div>
-<div style="display:grid;gap:10px;margin-top:6px">
-<button type="button" class="btn ghost block" onclick="testConn()">① 测试连接</button>
-<button type="button" class="btn block" onclick="finish(false)">② 完成安装</button></div>
+	return fmt.Sprintf(`<h1>初始化支付服务</h1>
+<p class="sub">配置站点和收款账号。安装完成后，设置将保存在本机数据库中。</p>%s
+<form id="f" method="post" autocomplete="off" onsubmit="event.preventDefault();finish(false)">
+<h2>站点与管理权限</h2>
+<label class="field">站点地址<input type="url" name="site_url" value="%s" placeholder="https://pay.example.com" required>
+<small>请输入对外访问的地址。收银台、商户跳转和回调地址都会用到它。</small></label>
+<div class="fields">
+<label>管理员密码<input name="admin_pass" type="password" minlength="6" autocomplete="new-password" placeholder="至少 6 位" required></label>
+<label>默认手续费率（%%）<input name="global_fee_rate" inputmode="decimal" value="6" required></label></div>
+<h2>爱发电收款账号</h2>
+<p class="hint">在 <a href="https://ifdian.net/dashboard/dev" target="_blank" rel="noopener">开发者后台</a> 开启自选金额发电，并复制同一账号的以下两项凭证。</p>
+<label class="field">用户 ID<input name="afdian_user_id" placeholder="user_id" autocapitalize="off" required></label>
+<label class="field">API Token<input name="afdian_token" type="password" placeholder="请输入 API Token" required></label>
+<div id="result" role="status"></div>
+<div class="actions">
+<button type="button" class="btn ghost" onclick="testConn()">测试连接</button>
+<button type="submit" class="btn">完成安装</button></div>
 %s
 </form>
 <script>
@@ -89,7 +82,7 @@ function show(html){document.getElementById('result').innerHTML=html}
 function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML}
 function focusField(name){
   var el=document.querySelector('[name="'+name+'"]'); if(!el)return;
-  el.style.borderColor='#e8543f'; el.style.boxShadow='0 0 0 3px rgba(232,84,63,.15)';
+  el.setAttribute('aria-invalid','true');el.oninput=function(){el.removeAttribute('aria-invalid')};
   el.scrollIntoView({behavior:'smooth',block:'center'});
   setTimeout(function(){try{el.focus()}catch(e){}},300);
 }
@@ -101,7 +94,7 @@ function precheck(){
   for(var k in need){
     var el=document.querySelector('[name="'+k+'"]');
     if(!el||!el.value.trim()){
-      show('<div class="badbox"><b>❌ 表单还差东西</b><br>'+need[k]+' 不能为空，已经帮你跳到这个输入框（红框那个）。</div>');
+      show('<div class="badbox"><b>请补全必填项</b><br>'+need[k]+' 不能为空。</div>');
       focusField(k);return null;
     }
   }
@@ -116,23 +109,27 @@ function render(d){
   if(d.field){setTimeout(function(){focusField(d.field)},60)}
   return h;
 }
+function busy(value){
+  document.querySelectorAll('#f button').forEach(function(b){b.disabled=value});
+}
 async function testConn(){
   var auto=precheck(); if(auto===null)return;
-  show('<div class="hint">正在连爱发电，稍等…'+(auto?'<br>已自动把站点地址补成 <code>'+esc(auto)+'</code>':'')+'</div>');
+  busy(true);show('<div class="hint">正在测试连接…'+(auto?'<br>已自动把站点地址补成 <code>'+esc(auto)+'</code>':'')+'</div>');
   try{var r=await fetch('/setup/test',{method:'POST',body:form()});show(render(await r.json()))}
   catch(e){show('<div class="badbox"><b>页面请求失败</b><br>'+esc(e)+'<br>反代请确认 POST 请求体被原样转发到容器 1457 端口。</div>')}
+  finally{busy(false)}
 }
 async function finish(skip){
   if(precheck()===null)return;
-  var fd=form(); if(skip)fd.append('skip','1');
+  busy(true);var fd=form(); if(skip)fd.append('skip','1');
   show('<div class="hint">正在写入配置…</div>');
   try{
     var r=await fetch('/setup/finish',{method:'POST',body:fd}),d=await r.json();
-    if(!d.ok){show(render(d));return}
-    show('<div class="okbox"><b>装好了 ✅</b><br>后台：<a href="'+esc(d.admin)+'">'+esc(d.admin)+'</a><br>'+
-      '爱发电通知地址：<code>'+esc(d.webhook)+'</code><br>把上面这个地址填进开发者后台的「通知地址」，然后进后台建商户。</div>');
-    document.querySelectorAll('button').forEach(function(b){b.disabled=true});
-  }catch(e){show('<div class="badbox"><b>请求失败</b><br>'+esc(e)+'</div>')}
+    if(!d.ok){show(render(d));busy(false);return}
+    show('<div class="okbox"><b>安装完成</b><br>后台：<a href="'+esc(d.admin)+'">'+esc(d.admin)+'</a><br>'+
+      '爱发电通知地址：<code>'+esc(d.webhook)+'</code><br>请在爱发电开发者后台填写通知地址，然后进入管理后台创建商户。</div>');
+    document.querySelectorAll('#f input').forEach(function(el){if(el.type==='password')el.value='';el.disabled=true});
+  }catch(e){busy(false);show('<div class="badbox"><b>请求失败</b><br>'+esc(e)+'</div>')}
 }
 </script>`, errHTML, html.EscapeString(siteURL), skip)
 }
@@ -164,35 +161,35 @@ func diagnose(r pingResult) diag {
 	switch r.Stage {
 	case "ok":
 		d.OK = true
-		d.Title = "✅ 连接正常，user_id 和 Token 都没问题"
+		d.Title = "连接正常，user_id 和 Token 都没问题"
 		d.Detail = fmt.Sprintf("爱发电返回 ec=200 %s，签名校验通过。可以点「完成安装」了。", r.EM)
 		return d
 	case "request":
-		d.Title = "❌ 请求都还没发出去"
+		d.Title = "请求都还没发出去"
 		d.Detail = "构造请求时报错：" + r.Err
 		d.Hints = []string{"检查 AFDIAN_API_BASE 这类自定义地址是否写成了合法 URL"}
 	case "network":
 		e := strings.ToLower(r.Err)
 		switch {
 		case strings.Contains(e, "no such host") || strings.Contains(e, "lookup ") || strings.Contains(e, "server misbehaving"):
-			d.Title, d.Detail = "❌ 连不上：域名解析失败", "找不到爱发电服务器地址："+r.Err
+			d.Title, d.Detail = "连不上：域名解析失败", "找不到爱发电服务器地址："+r.Err
 		case strings.Contains(e, "timeout") || strings.Contains(e, "deadline") || strings.Contains(e, "timed out"):
-			d.Title, d.Detail = "❌ 连不上：连接超时", "等不到爱发电回应："+r.Err
+			d.Title, d.Detail = "连不上：连接超时", "等不到爱发电回应："+r.Err
 		case strings.Contains(e, "x509") || strings.Contains(e, "certificate") || strings.Contains(e, "tls:"):
-			d.Title, d.Detail = "❌ 连不上：HTTPS 证书校验失败", r.Err
+			d.Title, d.Detail = "连不上：HTTPS 证书校验失败", r.Err
 		case strings.Contains(e, "refused"):
-			d.Title, d.Detail = "❌ 连不上：连接被拒绝", r.Err
+			d.Title, d.Detail = "连不上：连接被拒绝", r.Err
 		default:
-			d.Title, d.Detail = "❌ 连不上：网络请求失败", r.Err
+			d.Title, d.Detail = "连不上：网络请求失败", r.Err
 		}
 		d.Hints = netHints()
 	case "http":
-		d.Title = "❌ 爱发电返回了 HTTP 异常状态"
+		d.Title = "爱发电返回了 HTTP 异常状态"
 		d.Detail = fmt.Sprintf("HTTP %d（正常应为 200），多半是接口地址不对、被反代拦截或爱发电暂时故障。", r.HTTPCode)
 		d.Raw = r.Raw
 		d.Hints = netHints()
 	case "decode":
-		d.Title = "❌ 连上了，但返回内容不是预期的 JSON"
+		d.Title = "连上了，但返回内容不是预期的 JSON"
 		d.Detail = "爱发电应该返回 {\"ec\":200,...}，实际拿到的是别的内容，常被反代、WAF 或运营商错误页挡住。解析错误：" + r.Err
 		d.Raw = r.Raw
 		d.Hints = []string{"确认没有把 SITE_URL 或代理地址填到接口地址里", "用 curl -v https://ifdian.net/api/open/ping 看真实返回"}
@@ -202,11 +199,11 @@ func diagnose(r pingResult) diag {
 		// 400005 sign validation failed / 429 too many requests。
 		switch r.EC {
 		case 400002:
-			d.Title = "❌ 连上了，但这台机器的时间不对"
+			d.Title = "连上了，但这台机器的时间不对"
 			d.Detail = "爱发电说 ts 已过期（允许 3600 秒偏差）。签名里带秒级时间戳，容器/服务器时间不准就没法通过。"
 			d.Hints = []string{"在容器里跑一下 date 看时间；用 tzdata/ntp 校时，Docker 容器继承宿主机时间，先修宿主机"}
 		case 400004:
-			d.Title = "❌ 连上了，但爱发电找不到有效凭证"
+			d.Title = "连上了，但爱发电找不到有效凭证"
 			d.Detail = "ec=400004 " + r.EM + "。user_id 或 API Token 无效，也可能是开发者权限没开通 / Token 被重置过。"
 			d.Hints = []string{
 				"去开发者后台重新核对 user_id 与 API Token，两个必须来自同一个账号",
@@ -214,26 +211,22 @@ func diagnose(r pingResult) diag {
 				"确认填的是后台的 user_id，不是昵称、UID 显示名或方案 ID",
 			}
 		case 400005:
-			d.Title = "❌ 连上了，但签名校验没过（Token 不对）"
+			d.Title = "连上了，但签名校验没过（Token 不对）"
 			d.Detail = "ec=400005 " + r.EM + "。网络、接口和 user_id 基本没问题，就是 Token 与服务端对不上。"
-			if r.KVString != "" {
-				d.Detail += " 服务端期望的签名拼接串：" + r.KVString
-			}
 			d.Hints = []string{
 				"最常见：Token 首尾带了空格或换行，重新从开发者后台复制一次",
 				"确认 Token 与 user_id 是同一个账号的，且没有重新生成过",
-				"按上面的 kv_string 可以离线复算 MD5，定位到底哪个字段拼错了",
 			}
 		case 400003, 400001:
-			d.Title = "❌ 连上了，但接口参数格式没被接受"
+			d.Title = "连上了，但接口参数格式没被接受"
 			d.Detail = fmt.Sprintf("爱发电返回 ec=%d %s，属于服务端参数校验问题，不是凭证错误。", r.EC, r.EM)
 			d.Hints = []string{"已自动用 query-order 接口复核过一次；如果仍然失败，可能是爱发电接口临时调整，稍后再试"}
 		case 429:
-			d.Title = "❌ 连上了，但被爱发电限流了"
+			d.Title = "连上了，但被爱发电限流了"
 			d.Detail = "请求太频繁（ec=429），稍等一两分钟再点测试连接即可，配置本身不一定有问题。"
 			d.Hints = []string{"别连续猛点「测试连接」，等一会再试"}
 		default:
-			d.Title = "❌ 能连上爱发电，但凭证没通过"
+			d.Title = "能连上爱发电，但凭证没通过"
 			d.Detail = fmt.Sprintf("爱发电返回 ec=%d %s。网络和接口都是通的，问题在 user_id / API Token / 签名上。", r.EC, r.EM)
 			d.Hints = []string{
 				"最常见：Token 复制时首尾带了空格或换行，重新从开发者后台复制一次",
@@ -245,7 +238,7 @@ func diagnose(r pingResult) diag {
 			d.Detail += " 服务端说明：" + r.Explain
 		}
 	default:
-		d.Title, d.Detail = "❌ 连接测试没通过", "未知状态："+r.Stage
+		d.Title, d.Detail = "连接测试没通过", "未知状态："+r.Stage
 	}
 	return d
 }
@@ -260,7 +253,7 @@ func (s *server) checkSiteURL(ctx context.Context, site string) []string {
 	if err != nil {
 		return nil
 	}
-	resp, err := s.http.Do(req)
+	resp, err := publicHTTP.Do(req)
 	if err != nil {
 		return []string{"顺手提醒：从容器里访问 " + site + "/healthz 没成功。若用了反代 + SSL，确认反代转发到容器 1457 端口、证书有效、POST 请求体原样透传；域名未解析或 NAT 回环限制时容器内访问不到自己也属正常，但爱发电回调必须能访问到这个地址。"}
 	}
@@ -308,7 +301,7 @@ func (s *server) setupParams(r *http.Request) (installConfig, diag, bool) {
 		} else {
 			detail += " 服务端收到的字段：" + strings.Join(got, "、") + "（只列字段名，不含内容）。"
 		}
-		d := failDiag("❌ 表单还差东西", detail)
+		d := failDiag("请补全必填项", detail)
 		d.Field = installField(ic)
 		return ic, d, false
 	}
@@ -339,13 +332,12 @@ func failDiag(title, detail string) diag {
 
 // diagHTML 供后台「爱发电连接检查」复用同一套诊断文案。
 func diagHTML(d diag) string {
-	bg, border, color := "#eaf7ee", "#b7e2c3", "#1d6b39"
+	cls := "okbox"
 	if !d.OK {
-		bg, border, color = "#fdeeee", "#f5c2c2", "#a12626"
+		cls = "badbox"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `<div style="background:%s;border:1px solid %s;color:%s;border-radius:10px;padding:16px;margin:0 0 18px;font-size:14px;line-height:1.9;text-align:left">
-<b>%s</b><br>%s`, bg, border, color, html.EscapeString(d.Title), html.EscapeString(d.Detail))
+	fmt.Fprintf(&b, `<div class="%s"><b>%s</b><br>%s`, cls, html.EscapeString(d.Title), html.EscapeString(d.Detail))
 	if len(d.Hints) > 0 {
 		b.WriteString("<ul>")
 		for _, h := range d.Hints {
@@ -421,13 +413,13 @@ func (s *server) handleSetupFinish(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ic.InstalledAt = time.Now().Unix()
-	if err := s.store.saveInstallConfig(ic); err != nil {
-		respondJSON(w, failDiag("❌ 配置写不进数据库", err.Error()))
+	if err := s.store.saveInstallConfig(&ic); err != nil {
+		respondJSON(w, failDiag("配置写不进数据库", err.Error()))
 		return
 	}
-	_ = s.store.saveSettings(settings{GlobalFeeRate: ic.GlobalFeeRate})
+
 	c := ic.apply(s.getConfig())
 	s.applyConfig(c)
 	slog.Info("安装完成，配置已即时生效", "site_url", c.SiteURL, "port", c.Port)
-	respondJSON(w, diag{OK: true, Title: "装好了", Admin: "/admin/", Webhook: c.SiteURL + "/afdian"})
+	respondJSON(w, diag{OK: true, Title: "安装完成", Admin: "/admin/", Webhook: c.SiteURL + "/afdian"})
 }

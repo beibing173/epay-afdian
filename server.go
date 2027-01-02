@@ -2,10 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
+
 	"crypto/rsa"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 type server struct {
@@ -23,8 +25,11 @@ type server struct {
 	store          *store
 	afdian         *afdianClient
 	http           *http.Client
+	callbackHTTP   *http.Client
 	webhookKey     *rsa.PublicKey
 	installed      atomic.Bool
+	reconciling    atomic.Bool
+	notifying      atomic.Bool
 	reconcileFails atomic.Int32 // 连续对账查单失败次数
 }
 
@@ -51,6 +56,7 @@ func (s *server) applyConfig(c config) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/web/", serveAsset)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -83,7 +89,7 @@ func (s *server) routes() http.Handler {
 	s.registerSetup(mux)
 	s.registerAdmin(mux)
 	s.registerMerchant(mux)
-	return s.setupGate(mux)
+	return s.httpPolicy(s.setupGate(mux))
 }
 
 // setupGate：还没安装时，除了安装向导和健康检查，其它页面一律跳到 /setup。
@@ -94,7 +100,7 @@ func (s *server) setupGate(next http.Handler) http.Handler {
 			return
 		}
 		p := r.URL.Path
-		if p == "/healthz" || p == "/setup" || strings.HasPrefix(p, "/setup/") || p == "/favicon.ico" {
+		if strings.HasPrefix(p, "/web/") || p == "/healthz" || p == "/setup" || strings.HasPrefix(p, "/setup/") || p == "/favicon.ico" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -108,17 +114,21 @@ func respondJSON(w http.ResponseWriter, v any) {
 }
 
 func newTradeNo() string {
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	return "EP" + time.Now().Format("20060102150405") + strings.ToUpper(hex.EncodeToString(b))
+	b := randomBytes(8)
+	return "EP" + time.Now().In(cstZone).Format("20060102150405") + strings.ToUpper(hex.EncodeToString(b))
 }
 
 // createEpayOrder 是 submit.php / mapi.php 共用的下单逻辑：验签 → 算钱 → 落库。
 func (s *server) createEpayOrder(params map[string]string) (order, merchant, error) {
 	pid := params["pid"]
 	m, err := s.store.merchant(pid)
-	if err != nil || m.Status != 1 {
+	if err != nil || m.Status != 1 || m.Key == "" {
 		return order{}, merchant{}, fmt.Errorf("商户不存在或已停用")
+	}
+	for k, v := range params {
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return order{}, m, fmt.Errorf("请求编码必须为 UTF-8")
+		}
 	}
 	if !verifyEpaySign(params, m.Key, params["sign"]) {
 		return order{}, m, fmt.Errorf("签名校验失败")
@@ -137,9 +147,31 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 	}
 	for _, kv := range [][2]string{{"notify_url", params["notify_url"]}, {"return_url", params["return_url"]}} {
 		u, e := url.Parse(kv[1])
-		if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 			return order{}, m, fmt.Errorf("%s 不合法", kv[0])
 		}
+		if _, e := url.ParseQuery(u.RawQuery); e != nil {
+			return order{}, m, fmt.Errorf("%s 参数格式错误", kv[0])
+		}
+	}
+
+	typ := params["type"]
+	if typ == "" {
+		typ = "alipay"
+	}
+	// 商户重试必须与原请求一致，即使其间改了费率也沿用原快照。
+	existing := func() (order, merchant, error) {
+		old, e := s.store.order(pid, outTradeNo)
+		if e != nil {
+			return order{}, m, e
+		}
+		if old.Money != money || old.Type != typ || old.Name != name || old.NotifyURL != params["notify_url"] || old.ReturnURL != params["return_url"] || old.Param != params["param"] {
+			return order{}, m, fmt.Errorf("相同订单号的下单参数不一致")
+		}
+		return old, m, nil
+	}
+	if old, _, e := existing(); e != errNotFound {
+		return old, m, e
 	}
 
 	rateStr := m.effectiveRate(s.store.settings().GlobalFeeRate)
@@ -153,6 +185,9 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 	if mode == feeModeUser {
 		payAmount = money + fee
 	}
+	if payAmount > maxAmount {
+		return order{}, m, fmt.Errorf("金额超出范围")
+	}
 	if payAmount < 500 {
 		return order{}, m, fmt.Errorf("爱发电自选金额最低 5 元，当前实付 ¥%s", formatYuan(payAmount))
 	}
@@ -161,7 +196,7 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 		OutTradeNo:  outTradeNo,
 		TradeNo:     newTradeNo(),
 		PID:         pid,
-		Type:        params["type"],
+		Type:        typ,
 		Name:        name,
 		Money:       money,
 		FeeAmount:   fee,
@@ -177,9 +212,7 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 		NotifyState: "pending",
 		CreatedAt:   time.Now().Unix(),
 	}
-	if o.Type == "" {
-		o.Type = "alipay"
-	}
+	o.PaymentRef = o.TradeNo
 	if o.RemarkNeed {
 		shop := m.Name
 		if shop == "" {
@@ -189,10 +222,7 @@ func (s *server) createEpayOrder(params map[string]string) (order, merchant, err
 	}
 	if err = s.store.createOrder(o); err != nil {
 		if err == errExists {
-			old, e := s.store.order(pid, outTradeNo)
-			if e == nil && old.PayAmount == payAmount {
-				return old, m, nil // 幂等：同一订单号重复下单返回原订单
-			}
+			return existing()
 		}
 		return order{}, m, fmt.Errorf("创建订单失败: %w", err)
 	}
@@ -275,6 +305,10 @@ func (s *server) processWebhook(ctx context.Context, raw []byte, remote string) 
 			continue
 		}
 		matched = true
+		if a.Status != 2 {
+			s.logCallback("webhook", "订单未完成", fmt.Sprintf("status=%d", a.Status), trade, remote)
+			return 200, ""
+		}
 		if err = s.markPaid(a); err != nil {
 			s.logCallback("webhook", "入账被拒", err.Error(), trade, remote)
 			slog.Warn("订单入账被拒", "trade", trade, "error", err)
@@ -283,6 +317,7 @@ func (s *server) processWebhook(ctx context.Context, raw []byte, remote string) 
 	}
 	if !matched {
 		s.logCallback("webhook", "查单没找到该订单", fmt.Sprintf("爱发电对 out_trade_no=%s 返回 %d 条，都不匹配", trade, len(list)), trade, remote)
+		return 500, "order verification pending"
 	} else {
 		s.logCallback("webhook", "回调处理完成", "查单匹配并已按结果处理", trade, remote)
 	}
@@ -294,13 +329,20 @@ func (s *server) markPaid(a afdianOrder) error {
 	if a.Status != 2 {
 		return nil // 未支付完成
 	}
-	o, err := s.store.orderByNo(a.CustomOrderID)
+	if strings.TrimSpace(a.TradeNo) == "" || len(a.TradeNo) > 128 {
+		return errors.New("爱发电交易号无效")
+	}
+	o, err := s.store.orderByPaymentRef(a.CustomOrderID)
 	if err != nil {
 		e := fmt.Errorf("找不到对应订单: %w", err)
-		s.noteSuspect(a, e.Error(), "custom_order_id 在本地订单库里没有对应订单")
+		s.noteSuspect(a, e.Error(), "付款引用无法唯一匹配")
 		return e
 	}
 	if o.Paid {
+		if o.AfdianTradeNo != a.TradeNo {
+			s.noteSuspect(a, errAlreadyPaid.Error(), "重复付款")
+			return errAlreadyPaid
+		}
 		return nil // 幂等
 	}
 	got, err := parseCents(a.TotalAmount)
@@ -314,21 +356,24 @@ func (s *server) markPaid(a afdianOrder) error {
 		s.noteSuspect(a, e.Error(), "备注不匹配")
 		return e
 	}
-	return s.creditOrder(o, a.TradeNo)
+	err = s.creditOrder(o, a.TradeNo, "", false)
+	if errors.Is(err, errAlreadyPaid) {
+		s.noteSuspect(a, err.Error(), "重复付款")
+	}
+	return err
 }
 
 // creditOrder 是入账的唯一实现：自动回调、对账补单、人工认领都走它。
 // 真正的写入在 store.creditOrderTx 的单个事务里完成，避免并发重复入账。
-func (s *server) creditOrder(o order, afdianTradeNo string) error {
+func (s *server) creditOrder(o order, afdianTradeNo, claimID string, override bool) error {
 	now := time.Now().Unix()
 	avail := dNAt(now, s.store.settings().settleDays())
-	m, e := s.store.merchant(o.PID)
-	if e != nil {
-		m = merchant{PID: o.PID}
-		slog.Warn("入账时找不到商户记录，按默认模式记账", "pid", o.PID)
-	}
-	credited, err := s.store.creditOrderTx(o, afdianTradeNo, now, avail, m.mode())
+	credited, err := s.store.creditOrderTx(o, afdianTradeNo, now, avail, claimID, override)
 	if err != nil {
+		if claimID != "" {
+			s.recordEvent("error", "认领失败 "+o.TradeNo+"："+err.Error())
+			return err
+		}
 		slog.Error("订单入账失败", "out_trade_no", o.OutTradeNo, "error", err)
 		s.alert("入账失败", "订单 "+o.OutTradeNo+"："+err.Error())
 		return err
@@ -342,11 +387,8 @@ func (s *server) creditOrder(o order, afdianTradeNo string) error {
 
 // noteSuspect 把对不上号的付款单独记一笔，后台「疑似订单」页可人工认领或忽略。
 func (s *server) noteSuspect(a afdianOrder, reason, source string) {
-	if _, ok := s.store.findSuspect(a.TradeNo); ok {
-		return // 同一笔爱发电订单只留一条待处理
-	}
 	pid, expect := "", ""
-	if o, err := s.store.orderByNo(a.CustomOrderID); err == nil {
+	if o, err := s.store.orderByPaymentRef(a.CustomOrderID); err == nil {
 		pid, expect = o.PID, formatYuan(o.PayAmount)
 	}
 	if err := s.store.addSuspect(suspectCase{
@@ -361,25 +403,19 @@ func (s *server) noteSuspect(a afdianOrder, reason, source string) {
 	s.logCallback("suspect", "登记疑似订单", source+"："+reason, a.TradeNo, "")
 }
 
-// claimSuspect 人工认领：管理员确认钱确实到了，指定对应商户订单号后强制入账。
-func (s *server) claimSuspect(id, outTradeNo string) error {
+// 只接受唯一的平台单号。事务内再次检查疑似记录、实收和交易归属。
+func (s *server) claimSuspect(id, trade string, override bool) error {
 	c, err := s.store.suspect(id)
 	if err != nil || c.Status != "pending" {
-		return fmt.Errorf("疑似订单不存在或已处理")
+		return errors.New("疑似订单不存在或已处理")
 	}
-	o, err := s.store.orderByNo(strings.TrimSpace(outTradeNo))
+	o, err := s.store.orderByTradeNo(strings.TrimSpace(trade))
 	if err != nil {
-		return fmt.Errorf("本地找不到商户订单号 %s", outTradeNo)
+		return errors.New("平台单号不存在或不唯一")
 	}
-	if !o.Paid {
-		if err = s.creditOrder(o, c.AfdianTradeNo); err != nil {
-			return err
-		}
-	}
-	c.OutTradeNo, c.Status, c.HandledAt = o.OutTradeNo, "claimed", time.Now().Unix()
-	if err = s.store.addSuspect(c); err != nil {
+	if err = s.creditOrder(o, c.AfdianTradeNo, id, override); err != nil {
 		return err
 	}
-	s.logCallback("diagnose", "人工认领入账完成", "疑似订单 "+id+" 认领到 "+o.OutTradeNo, c.AfdianTradeNo, "")
+	s.logCallback("diagnose", "人工认领入账完成", fmt.Sprintf("疑似订单 %s 认领到 %s，实收 %s，应付 %s", id, o.TradeNo, c.Got, formatYuan(o.PayAmount)), c.AfdianTradeNo, "")
 	return nil
 }

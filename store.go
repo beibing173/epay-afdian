@@ -1,16 +1,17 @@
 package main
 
 import (
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -30,7 +31,10 @@ func fmtTime(unix int64, layout string) string {
 var buckets = []string{"meta", "merchants", "orders", "ledger", "withdrawals",
 	"notifylogs", "callbacklogs", "suspects", "webhookevents", "runtimeevents"}
 
-type store struct{ db *bolt.DB }
+type store struct {
+	db       *bolt.DB
+	backupMu sync.Mutex
+}
 
 func openStore(path string) (*store, error) {
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 5 * time.Second})
@@ -43,7 +47,7 @@ func openStore(path string) (*store, error) {
 				return e
 			}
 		}
-		return nil
+		return initOrderIndexes(tx)
 	})
 	if err != nil {
 		_ = db.Close()
@@ -55,8 +59,7 @@ func openStore(path string) (*store, error) {
 func (s *store) close() { _ = s.db.Close() }
 
 func newID() string {
-	b := make([]byte, 5)
-	_, _ = rand.Read(b)
+	b := randomBytes(5)
 	return strconv.FormatInt(time.Now().UnixNano(), 10) + "-" + hex.EncodeToString(b)
 }
 
@@ -91,29 +94,72 @@ func listJSON[T any](b *bolt.Bucket) ([]T, error) {
 
 // ---------- 安装配置 ----------
 
-// installConfig 返回落库的安装配置；第二个返回值表示是否已经装好。
-func (s *store) installConfig() (installConfig, bool) {
-	var ic installConfig
-	err := s.db.View(func(tx *bolt.Tx) error {
-		return getJSON(tx.Bucket([]byte("meta")), "install", &ic)
+// 只有缺失安装记录才允许进入向导。损坏的安装数据不能视为全新实例。
+func (s *store) installConfig() (ic installConfig, installed bool, err error) {
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("meta"))
+		if e := getJSON(b, "install", &ic); e != nil {
+			if e == errNotFound {
+				for _, name := range []string{"orders", "merchants", "ledger"} {
+					if k, _ := tx.Bucket([]byte(name)).Cursor().First(); k != nil {
+						return errors.New("已有业务数据但缺少安装记录，请检查数据库")
+					}
+				}
+				return nil
+			}
+			return e
+		}
+		if ic.InstalledAt <= 0 {
+			return errors.New("安装记录不完整")
+		}
+		legacy := ic.AdminPass != ""
+		if e := ic.protectPassword(); e != nil {
+			return e
+		}
+		installed = true
+		if legacy {
+			return putJSON(b, "install", ic)
+		}
+		return nil
 	})
-	return ic, err == nil && ic.InstalledAt > 0
+	return
 }
 
-func (s *store) saveInstallConfig(ic installConfig) error {
+func (s *store) saveInstallConfig(ic *installConfig) error {
+	if err := ic.protectPassword(); err != nil {
+		return err
+	}
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("meta")), "install", ic)
+		b := tx.Bucket([]byte("meta"))
+		if b.Get([]byte("install")) != nil {
+			return errors.New("已完成安装，请刷新页面")
+		}
+		if err := putJSON(b, "install", ic); err != nil {
+			return err
+		}
+		st := defaultSettings()
+		st.GlobalFeeRate = ic.GlobalFeeRate
+		return putJSON(b, "settings", st)
 	})
 }
 
 // ---------- 全局设置 ----------
 
+func defaultSettings() settings {
+	return settings{GlobalFeeRate: "6", SettleDays: 1, ReconcileMin: 5, AfdianFeeRate: "6", BackupHours: 6, BackupKeep: 7}
+}
+
 func (s *store) settings() settings {
-	st := settings{GlobalFeeRate: "6", SettleDays: 1, ReconcileMin: 5,
-		AfdianFeeRate: "6", BackupHours: 6, BackupKeep: 7}
+	st := defaultSettings()
 	_ = s.db.View(func(tx *bolt.Tx) error {
 		return getJSON(tx.Bucket([]byte("meta")), "settings", &st)
 	})
+	// 老安装器仅写费率，其余字段全为零。后台主动关闭备份仍会保留非零的保留份数。
+	if st.BackupHours == 0 && st.BackupKeep == 0 && st.ReconcileMin == 0 && st.SettleDays == 0 && st.AfdianFeeRate == "" {
+		rate := st.GlobalFeeRate
+		st = defaultSettings()
+		st.GlobalFeeRate = rate
+	}
 	if st.GlobalFeeRate == "" {
 		st.GlobalFeeRate = "6"
 	}
@@ -134,9 +180,12 @@ func (s *store) metaTime(key string) int64 {
 }
 
 func (s *store) setMetaTime(key string, v int64) {
-	_ = s.db.Update(func(tx *bolt.Tx) error {
+	err := s.db.Update(func(tx *bolt.Tx) error {
 		return tx.Bucket([]byte("meta")).Put([]byte(key), []byte(strconv.FormatInt(v, 10)))
 	})
+	if err != nil {
+		slog.Error("任务状态保存失败", "key", key, "error", err)
+	}
 }
 
 func (s *store) saveSettings(st settings) error {
@@ -172,6 +221,21 @@ func (s *store) saveMerchant(m merchant) error {
 	})
 }
 
+func (s *store) updateRemarks(m merchant, required bool, tpl string) (fresh merchant, err error) {
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("merchants"))
+		if err := getJSON(b, m.PID, &fresh); err != nil {
+			return err
+		}
+		if fresh.Key != m.Key || fresh.Status != 1 {
+			return errors.New("商户状态已变更，请重新登录")
+		}
+		fresh.RemarkRequired, fresh.RemarkTemplate = required, tpl
+		return putJSON(b, m.PID, fresh)
+	})
+	return
+}
+
 // ---------- 订单 ----------
 
 func orderKey(pid, outTradeNo string) string { return pid + "|" + outTradeNo }
@@ -182,6 +246,9 @@ func (s *store) createOrder(o order) error {
 		k := orderKey(o.PID, o.OutTradeNo)
 		if b.Get([]byte(k)) != nil {
 			return errExists
+		}
+		if err := indexOrder(tx, []byte(k), o, false); err != nil {
+			return err
 		}
 		return putJSON(b, k, o)
 	})
@@ -195,49 +262,6 @@ func (s *store) order(pid, outTradeNo string) (order, error) {
 	return o, err
 }
 
-func (s *store) orderByNo(outTradeNo string) (order, error) {
-	var found order
-	err := s.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket([]byte("orders")).ForEach(func(k, v []byte) error {
-			parts := strings.SplitN(string(k), "|", 2)
-			if len(parts) == 2 && parts[1] == outTradeNo {
-				return json.Unmarshal(v, &found)
-			}
-			return nil
-		})
-	})
-	if err != nil {
-		return found, err
-	}
-	if found.OutTradeNo == "" {
-		return found, errNotFound
-	}
-	return found, nil
-}
-
-func (s *store) orderByTradeNo(tradeNo string) (order, error) {
-	var found order
-	err := s.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket([]byte("orders")).ForEach(func(_, v []byte) error {
-			var o order
-			if e := json.Unmarshal(v, &o); e != nil {
-				return e
-			}
-			if o.TradeNo == tradeNo {
-				found = o
-			}
-			return nil
-		})
-	})
-	if err != nil {
-		return found, err
-	}
-	if found.OutTradeNo == "" {
-		return found, errNotFound
-	}
-	return found, nil
-}
-
 func (s *store) orders() ([]order, error) {
 	var out []order
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -249,17 +273,11 @@ func (s *store) orders() ([]order, error) {
 	return out, err
 }
 
-func (s *store) saveOrder(o order) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("orders")), orderKey(o.PID, o.OutTradeNo), o)
-	})
-}
-
 // creditOrderTx 把「判重 → 标记已支付 → 写账单流水 → 关闭疑似订单」放进同一个写事务。
 // bbolt 的写事务是串行的，所以 Webhook / 定时对账 / 回调重放 / 人工认领同时到达时，
 // 只有第一个能真正入账，其余读到 cur.Paid 就直接返回，不会重复记流水或重复通知。
 // 返回 credited 表示本次是否真的入账（false 即幂等命中）。
-func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, feeMode string) (bool, error) {
+func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, claimID string, override bool) (bool, error) {
 	var credited bool
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		orders := tx.Bucket([]byte("orders"))
@@ -268,12 +286,48 @@ func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, f
 		if err := getJSON(orders, key, &cur); err != nil {
 			return err
 		}
+		if cur.TradeNo != o.TradeNo || afdianTradeNo == "" {
+			return errors.New("订单或交易号无效")
+		}
 		if cur.Paid {
-			return nil // 已入账，幂等
+			if cur.AfdianTradeNo != afdianTradeNo || claimID != "" {
+				return errAlreadyPaid
+			}
+			return nil
+		}
+		used := tx.Bucket([]byte("by_afdian"))
+		if used.Get([]byte(afdianTradeNo)) != nil {
+			return errPaymentUsed
+		}
+		if claimID != "" {
+			var c suspectCase
+			if err := getJSON(tx.Bucket([]byte("suspects")), claimID, &c); err != nil {
+				return err
+			}
+			if c.Status != "pending" || c.AfdianTradeNo != afdianTradeNo {
+				return errors.New("疑似订单已处理或交易号不符")
+			}
+			got, err := parseCents(c.Got)
+			if err != nil || got <= 0 {
+				return errors.New("无法确认实际收款金额")
+			}
+			if got != cur.PayAmount && !override {
+				return errors.New("实收与应付不符，请核实差额后明确确认")
+			}
+			cur.Received = got
+		}
+		if err := used.Put([]byte(afdianTradeNo), []byte(key)); err != nil {
+			return err
+		}
+		if err := tx.Bucket([]byte("unpaid")).Delete([]byte(key)); err != nil {
+			return err
 		}
 		cur.Paid, cur.PaidAt, cur.Status = true, now, "paid"
 		cur.NotifyState, cur.NextNotify, cur.NotifyTries = "pending", now, 0
 		cur.AfdianTradeNo = afdianTradeNo
+		if err := tx.Bucket([]byte("notify_due")).Put(dueKey(cur), []byte(key)); err != nil {
+			return err
+		}
 		if err := putJSON(orders, key, cur); err != nil {
 			return err
 		}
@@ -285,7 +339,7 @@ func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, f
 		}); err != nil {
 			return err
 		}
-		if feeMode == feeModeMerchant && cur.FeeAmount > 0 {
+		if cur.FeeMode == feeModeMerchant && cur.FeeAmount > 0 {
 			fid := newID()
 			if err := putJSON(ledgers, fid, ledger{
 				ID: fid, PID: cur.PID, OrderNo: cur.OutTradeNo, Kind: "fee",
@@ -303,6 +357,7 @@ func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, f
 		for _, c := range cs {
 			if c.AfdianTradeNo == afdianTradeNo && c.Status == "pending" {
 				c.Status, c.HandledAt = "claimed", now
+				c.PID, c.ClaimedTradeNo = cur.PID, cur.TradeNo
 				if err := putJSON(sb, c.ID, c); err != nil {
 					return err
 				}
@@ -318,12 +373,6 @@ func (s *store) creditOrderTx(o order, afdianTradeNo string, now, avail int64, f
 }
 
 // ---------- 流水 / 提现 / 通知日志 ----------
-
-func (s *store) addLedger(l ledger) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("ledger")), l.ID, l)
-	})
-}
 
 func (s *store) ledger(pid string) ([]ledger, error) {
 	var out []ledger
@@ -345,12 +394,6 @@ func (s *store) ledger(pid string) ([]ledger, error) {
 	return out, err
 }
 
-func (s *store) addWithdrawal(w withdrawal) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("withdrawals")), w.ID, w)
-	})
-}
-
 func (s *store) withdrawals() ([]withdrawal, error) {
 	var out []withdrawal
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -362,78 +405,73 @@ func (s *store) withdrawals() ([]withdrawal, error) {
 	return out, err
 }
 
-func (s *store) withdrawal(id string) (withdrawal, error) {
-	var w withdrawal
-	err := s.db.View(func(tx *bolt.Tx) error {
-		return getJSON(tx.Bucket([]byte("withdrawals")), id, &w)
-	})
-	return w, err
-}
-
-func (s *store) addNotifyLog(l notifyLog) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("notifylogs")), l.ID, l)
-	})
-}
-
-func (s *store) notifyLogs() ([]notifyLog, error) {
+// 老日志缺少 PID，只在管理端展示。先按归属筛选，再限制条数。
+func (s *store) notifyLogs(pid string) ([]notifyLog, error) {
 	var out []notifyLog
 	err := s.db.View(func(tx *bolt.Tx) error {
-		var e error
-		out, e = listJSON[notifyLog](tx.Bucket([]byte("notifylogs")))
-		return e
+		c := tx.Bucket([]byte("notifylogs")).Cursor()
+		for k, v := c.Last(); k != nil && len(out) < 300; k, v = c.Prev() {
+			var l notifyLog
+			if err := json.Unmarshal(v, &l); err != nil {
+				return err
+			}
+			if pid == "" || l.PID == pid {
+				out = append(out, l)
+			}
+		}
+		return nil
 	})
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
-	if len(out) > 300 {
-		out = out[:300]
-	}
 	return out, err
 }
 
-// balanceOf 返回商户账上净额（含未到 D+N 的部分）。
-func (s *store) balanceOf(pid string) (int64, error) {
-	ls, err := s.ledger(pid)
-	if err != nil {
-		return 0, err
-	}
-	var total int64
-	for _, l := range ls {
-		total += l.Amount
-	}
-	wds, err := s.withdrawals()
-	if err != nil {
-		return 0, err
-	}
-	for _, w := range wds {
-		if w.PID == pid && w.Status != "rejected" {
-			total -= w.Amount
-		}
-	}
-	return total, nil
-}
+type balance struct{ total, available int64 }
 
-// availableForWithdraw 只统计已过 D+N 的入账，扣掉提现占用。
-func (s *store) availableForWithdraw(pid string, now int64) (int64, error) {
-	ls, err := s.ledger(pid)
-	if err != nil {
-		return 0, err
-	}
-	var total int64
-	for _, l := range ls {
-		if l.AvailableAt <= now {
-			total += l.Amount
+// 同一次快照计算总额和已结算金额。商户列表只需遍历一遍流水与历史提现。
+func (s *store) balances(now int64) (map[string]balance, error) {
+	result := make(map[string]balance)
+	apply := func(pid string, amount int64, settled bool) error {
+		b := result[pid]
+		sum := b.total + amount
+		if (amount > 0 && sum < b.total) || (amount < 0 && sum > b.total) {
+			return errors.New("余额超出范围")
 		}
-	}
-	wds, err := s.withdrawals()
-	if err != nil {
-		return 0, err
-	}
-	for _, w := range wds {
-		if w.PID == pid && w.Status != "rejected" {
-			total -= w.Amount
+		b.total = sum
+		if settled {
+			sum = b.available + amount
+			if (amount > 0 && sum < b.available) || (amount < 0 && sum > b.available) {
+				return errors.New("已结算金额超出范围")
+			}
+			b.available = sum
 		}
+		result[pid] = b
+		return nil
 	}
-	return total, nil
+	err := s.db.View(func(tx *bolt.Tx) error {
+		err := tx.Bucket([]byte("ledger")).ForEach(func(_, v []byte) error {
+			var l ledger
+			if err := json.Unmarshal(v, &l); err != nil {
+				return err
+			}
+			return apply(l.PID, l.Amount, l.AvailableAt <= now)
+		})
+		if err != nil {
+			return err
+		}
+		return tx.Bucket([]byte("withdrawals")).ForEach(func(_, v []byte) error {
+			var w withdrawal
+			if err := json.Unmarshal(v, &w); err != nil {
+				return err
+			}
+			if w.Status == "rejected" {
+				return nil
+			}
+			if w.Amount < 0 {
+				return errors.New("历史提现金额异常")
+			}
+			return apply(w.PID, -w.Amount, true)
+		})
+	})
+	return result, err
 }
 
 // dNAt 返回 paid_at 所属日期之后第 n 天的零点（东八区），n=1 即原来的 D+1。
@@ -481,7 +519,20 @@ func (s *store) callbackLogs() []callbackLog {
 
 func (s *store) addSuspect(c suspectCase) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return putJSON(tx.Bucket([]byte("suspects")), c.ID, c)
+		if tx.Bucket([]byte("by_afdian")).Get([]byte(c.AfdianTradeNo)) != nil {
+			return nil
+		}
+		b := tx.Bucket([]byte("suspects"))
+		cases, err := listJSON[suspectCase](b)
+		if err != nil {
+			return err
+		}
+		for _, prev := range cases {
+			if prev.AfdianTradeNo == c.AfdianTradeNo {
+				return nil
+			}
+		}
+		return putJSON(b, c.ID, c)
 	})
 }
 
@@ -504,14 +555,19 @@ func (s *store) suspects() []suspectCase {
 	return out
 }
 
-// findSuspect 按爱发电订单号找一条还没处理的疑似订单，避免重复堆积。
-func (s *store) findSuspect(tradeNo string) (suspectCase, bool) {
-	for _, c := range s.suspects() {
-		if c.AfdianTradeNo == tradeNo && c.Status == "pending" {
-			return c, true
+func (s *store) ignoreSuspect(id string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("suspects"))
+		var c suspectCase
+		if err := getJSON(b, id, &c); err != nil {
+			return err
 		}
-	}
-	return suspectCase{}, false
+		if c.Status != "pending" {
+			return errors.New("该记录已处理")
+		}
+		c.Status, c.HandledAt = "ignored", time.Now().Unix()
+		return putJSON(b, id, c)
+	})
 }
 
 // ---------- 原始回调正文（用于重放） ----------
@@ -592,13 +648,15 @@ func (s *store) backupDir() string {
 
 // backup 用 bolt 的事务快照复制，不锁死正在跑的服务；返回备份文件绝对路径。
 func (s *store) backup(keep int) (string, error) {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
 	dir := s.backupDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("epay-%s.db", fmtTime(time.Now().Unix(), "20060102-150405"))
+	name := fmt.Sprintf("epay-%s.db", time.Now().In(cstZone).Format("20060102-150405.000000000"))
 	tmp := filepath.Join(dir, "."+name+".tmp")
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
 		return "", err
 	}
@@ -615,6 +673,7 @@ func (s *store) backup(keep int) (string, error) {
 	}
 	final := filepath.Join(dir, name)
 	if err = os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
 		return "", err
 	}
 	s.pruneBackups(keep)

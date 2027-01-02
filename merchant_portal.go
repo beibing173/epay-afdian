@@ -27,14 +27,14 @@ func merchantNavHTML() string {
 }
 
 func merchantPage(w http.ResponseWriter, title, body string) {
-	dashboardPage(w, title, merchantNavHTML(), body)
+	renderPage(w, title, merchantNavHTML(), "merchant", body)
 }
 
 func (s *server) merchantToken(m merchant) string {
 	exp := time.Now().Add(24 * time.Hour).Unix()
-	mac := hmac.New(sha256.New, []byte(s.getConfig().AdminPass+"|"+m.Key))
-	_, _ = fmt.Fprintf(mac, "merchant|%s|%d", m.PID, exp)
-	return fmt.Sprintf("%s|%d|%s", m.PID, exp, base64.RawURLEncoding.EncodeToString(mac.Sum(nil)))
+	mac := hmac.New(sha256.New, sessionKey)
+	_, _ = fmt.Fprintf(mac, "merchant|%s|%d|%s", m.PID, exp, m.Key)
+	return fmt.Sprintf("%s|%d|%s", base64.RawURLEncoding.EncodeToString([]byte(m.PID)), exp, base64.RawURLEncoding.EncodeToString(mac.Sum(nil)))
 }
 
 // merchantOf 从签名 cookie 还原商户；每次都重读商户表，停用/改密钥后旧 cookie 立即失效。
@@ -51,12 +51,16 @@ func (s *server) merchantOf(r *http.Request) (merchant, bool) {
 	if err != nil || exp < time.Now().Unix() {
 		return merchant{}, false
 	}
-	m, err := s.store.merchant(parts[0])
+	pid, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return merchant{}, false
+	}
+	m, err := s.store.merchant(string(pid))
 	if err != nil || m.Status != 1 {
 		return merchant{}, false
 	}
-	mac := hmac.New(sha256.New, []byte(s.getConfig().AdminPass+"|"+m.Key))
-	_, _ = fmt.Fprintf(mac, "merchant|%s|%d", m.PID, exp)
+	mac := hmac.New(sha256.New, sessionKey)
+	_, _ = fmt.Fprintf(mac, "merchant|%s|%d|%s", m.PID, exp, m.Key)
 	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(parts[2]), []byte(want)) {
 		return merchant{}, false
@@ -71,14 +75,14 @@ func (s *server) registerMerchant(mux *http.ServeMux) {
 			pid, key := strings.TrimSpace(r.PostForm.Get("pid")), strings.TrimSpace(r.PostForm.Get("key"))
 			m, err := s.store.merchant(pid)
 			if err == nil && m.Status == 1 && hmac.Equal([]byte(m.Key), []byte(key)) && key != "" {
-				http.SetCookie(w, &http.Cookie{Name: merchantCookie, Value: s.merchantToken(m), Path: "/merchant", HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: time.Now().Add(24 * time.Hour)})
+				http.SetCookie(w, &http.Cookie{Name: merchantCookie, Value: s.merchantToken(m), Path: "/merchant", HttpOnly: true, Secure: s.secureCookie(r), SameSite: http.SameSiteLaxMode, Expires: time.Now().Add(24 * time.Hour)})
 				http.Redirect(w, r, "/merchant/", http.StatusFound)
 				return
 			}
-			page(w, "商户登录", merchantLoginForm("商户号或密钥不对，或者商户被停用了"))
+			portalPage(w, "商户登录", merchantLoginForm("商户号或密钥不对，或者商户被停用了"))
 			return
 		}
-		page(w, "商户登录", merchantLoginForm(""))
+		portalPage(w, "商户登录", merchantLoginForm(""))
 	})
 	mux.HandleFunc("/merchant/logout", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: merchantCookie, Value: "", Path: "/merchant", MaxAge: -1})
@@ -99,12 +103,12 @@ func merchantLoginForm(err string) string {
 	if err != "" {
 		note = `<div class="note">` + html.EscapeString(err) + `</div>`
 	}
-	return `<h1>商户中心</h1><div class="sub">用商户号 PID 和商户密钥登录，查看订单、账单和接入信息</div>` + note +
-		`<form method="post" style="font-size:13px;line-height:2.6">
-<label>商户号 PID</label><br><input name="pid" placeholder="例如 1001" ><br>
-<label>商户密钥 KEY</label><br><input name="key" type="password" placeholder="后台建商户时设的密钥" style="margin-bottom:14px"><br>
-<button class="btn" type="submit">登录</button></form>
-<div class="hint" style="margin-top:18px">没有商户号？找平台管理员在后台「商户」里给你建一个。</div>`
+	return `<h1>商户中心</h1><p class="sub">请使用平台分配的商户号和密钥登录。</p>` + note + `
+<form class="login" method="post">
+<label>商户号 PID<input name="pid" placeholder="请输入商户号" autocomplete="username" autocapitalize="off" required></label>
+<label>商户密钥 KEY<input name="key" type="password" placeholder="请输入密钥" autocomplete="current-password" required></label>
+<button class="btn block">登录` + icon("arrow") + `</button></form>
+<a class="switch" href="/admin/login">切换至管理登录</a>`
 }
 
 func (s *server) merchantRouter(w http.ResponseWriter, r *http.Request, m merchant) {
@@ -132,20 +136,18 @@ func (s *server) merchantRouter(w http.ResponseWriter, r *http.Request, m mercha
 
 // myOrders 只取当前商户的订单，按创建时间倒序。
 func (s *server) myOrders(pid string) []order {
-	all, _ := s.store.orders()
-	out := make([]order, 0)
-	for _, o := range all {
-		if o.PID == pid {
-			out = append(out, o)
-		}
-	}
+	out, _ := s.store.merchantOrders(pid)
 	return out
 }
 
 func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 	now := time.Now().Unix()
-	bal, _ := s.store.balanceOf(m.PID)
-	avail, _ := s.store.availableForWithdraw(m.PID, now)
+	balances, err := s.store.balances(now)
+	if err != nil {
+		http.Error(w, "余额读取失败", 500)
+		return
+	}
+	bal, avail := balances[m.PID].total, balances[m.PID].available
 	os := s.myOrders(m.PID)
 	paid := 0
 	for _, o := range os {
@@ -174,25 +176,25 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 		if o.Paid {
 			st = "已支付"
 		}
-		rows = append(rows, []string{esc(o.OutTradeNo), esc(o.Name), "¥" + formatYuan(o.Money), "¥" + formatYuan(o.PayAmount), st,
+		rows = append(rows, []string{esc(o.OutTradeNo), esc(o.Name), "¥" + formatYuan(o.Money), "¥" + formatYuan(o.received()), st,
 			fmtTime(o.CreatedAt, "01-02 15:04")})
 	}
-	body := fmt.Sprintf(`<h1>您好，%s</h1>
-<div class="sub">商户号 <code>%s</code> · <a href="/merchant/api">查看接入信息（PID / 密钥 / 接口地址）</a></div>
+	body := fmt.Sprintf(`<h1>%s</h1>
+<div class="sub">商户号 <code>%s</code> · <a href="/merchant/api">接入信息</a></div>
 <div class="stats">
 <div class="stat"><div class="k">当前余额</div><div class="v">¥%s</div></div>
 <div class="stat"><div class="k">已结算（D+%d）</div><div class="v">¥%s</div></div>
 <div class="stat"><div class="k">订单</div><div class="v">%d <small>笔</small></div></div>
 <div class="stat"><div class="k">已支付</div><div class="v">%d <small>笔</small></div></div>
 </div>
-<div class="note">提现功能已停用：余额只作账单记录，需要结算请与平台管理员线下处理。「已结算」按 D+N 标记，不再代表可申请提现。</div>
-<h2>账户设置</h2>
-<div class="hint"><a href="/merchant/settings">修改备注确认与备注内容 →</a></div>
-%s
+<div class="hint">余额仅供对账，结算请联系平台管理员。</div>
 <h2>最近订单</h2>
-%s
-<div class="hint"><a href="/merchant/orders">查看全部订单 →</a></div>`,
-		esc(m.Name), esc(m.PID), formatYuan(bal), s.store.settings().settleDays(), formatYuan(avail), len(os), paid,
+%[9]s
+<div class="hint"><a href="/merchant/orders">查看全部订单</a></div>
+<h2>账户信息</h2>
+%[8]s
+<div class="hint"><a href="/merchant/settings">修改付款备注</a></div>`,
+		esc(merchantName(m)), esc(m.PID), formatYuan(bal), s.store.settings().settleDays(), formatYuan(avail), len(os), paid,
 		table([]string{"项目", "当前值"}, [][]string{
 			{"手续费率", esc(m.effectiveRate(s.store.settings().GlobalFeeRate)) + " %"},
 			{"手续费模式", mode},
@@ -201,7 +203,7 @@ func (s *server) merchantHome(w http.ResponseWriter, m merchant) {
 			{"结算周期", "D+" + strconv.Itoa(s.store.settings().settleDays())},
 			{"商户状态", "启用"},
 		}),
-		table([]string{"商户订单号", "商品", "订单金额", "用户实付", "状态", "时间"}, rows))
+		table([]string{"商户订单号", "商品", "订单金额", "应付 / 实收", "状态", "时间"}, rows))
 	merchantPage(w, "商户概览", body)
 }
 
@@ -211,14 +213,14 @@ func (s *server) merchantOrders(w http.ResponseWriter, m merchant) {
 		st, nt := "待付款", "—"
 		if o.Paid {
 			st = "已支付"
-			nt = o.NotifyState
+			nt = notifyLabel(o.NotifyState)
 		}
-		rows = append(rows, []string{esc(o.OutTradeNo), esc(o.TradeNo), esc(o.Type), esc(o.Name),
-			"¥" + formatYuan(o.Money), "¥" + formatYuan(o.FeeAmount), "¥" + formatYuan(o.PayAmount),
+		rows = append(rows, []string{esc(o.OutTradeNo), copyValue(o.TradeNo), esc(o.Type), esc(o.Name),
+			"¥" + formatYuan(o.Money), "¥" + formatYuan(o.FeeAmount), "¥" + formatYuan(o.received()),
 			st, nt, fmtTime(o.CreatedAt, "01-02 15:04")})
 	}
-	merchantPage(w, "我的订单", `<h1>我的订单</h1><div class="sub">只看得到自己商户号下的订单；金额单位元，手续费按商户设置计算</div>`+
-		table([]string{"商户订单号", "平台单号", "方式", "商品", "订单金额", "手续费", "用户实付", "状态", "通知", "时间"}, rows))
+	merchantPage(w, "我的订单", `<h1>我的订单</h1><div class="sub">展开订单可查看平台单号、手续费与通知状态。</div>`+
+		table([]string{"商户订单号", "平台单号", "方式", "商品", "订单金额", "手续费", "应付 / 实收", "状态", "通知", "时间"}, rows))
 }
 
 func (s *server) merchantLedger(w http.ResponseWriter, m merchant) {
@@ -231,54 +233,47 @@ func (s *server) merchantLedger(w http.ResponseWriter, m merchant) {
 		}
 		rows = append(rows, []string{"¥" + formatYuan(l.Amount), kind, esc(l.OrderNo), esc(l.Note),
 			fmtTime(l.CreatedAt, "01-02 15:04"),
-			fmtTime(l.AvailableAt, "01-02 00:00")})
+			settlementLabel(l.AvailableAt)})
 	}
 	merchantPage(w, "账单", `<h1>账单</h1><div class="sub">订单按原额入账，手续费单独记一笔负数流水；提现功能已停用，本页仅供核对</div>`+
 		table([]string{"金额", "类型", "关联订单", "说明", "记账时间", "结算标记"}, rows))
 }
 
 func (s *server) merchantLogs(w http.ResponseWriter, m merchant) {
-	mine := map[string]bool{}
-	for _, o := range s.myOrders(m.PID) {
-		mine[o.OutTradeNo] = true
-	}
-	logs, _ := s.store.notifyLogs()
+	logs, _ := s.store.notifyLogs(m.PID)
 	rows := [][]string{}
 	for _, l := range logs {
-		if !mine[l.OrderNo] {
-			continue
-		}
-		rows = append(rows, []string{esc(l.OrderNo), esc(l.URL), esc(l.Result), fmtTime(l.CreatedAt, "01-02 15:04")})
+		rows = append(rows, []string{esc(l.TradeNo), esc(l.OrderNo), esc(l.URL), esc(l.Result), fmtTime(l.CreatedAt, "01-02 15:04")})
 	}
 	merchantPage(w, "通知日志", `<h1>通知日志</h1><div class="sub">给商户 notify_url 发异步通知的结果；失败会自动重试</div>`+
-		table([]string{"平台单号", "通知地址", "结果", "时间"}, rows))
+		table([]string{"平台单号", "商户订单号", "通知地址", "结果", "时间"}, rows))
 }
 
 func (s *server) merchantAPIInfo(w http.ResponseWriter, m merchant) {
 	site := s.getConfig().SiteURL
 	body := fmt.Sprintf(`<h1>接入信息</h1>
-<div class="sub">按彩虹易支付协议对接，下面这些值直接填到你的商户程序里</div>
+<div class="sub">在商户程序中选择易支付，并填写网关地址、商户号与密钥。</div>
 %s
 <h2>接口地址</h2>
 %s
 <h2>MD5 签名规则</h2>
-<div class="note" class="notebox">
-① 除 <code>sign</code>、<code>sign_type</code> 外的参数按参数名 ASCII 升序排序；<br>
-② 拼成 <code>k=v&k=v</code>（值不 URL 编码、空值不参与）；<br>
-③ 末尾直接接上商户密钥，做 32 位小写 MD5，作为 <code>sign</code>；<br>
-④ <code>sign_type=MD5</code>。异步通知用同一套规则验签，商户回 <code>success</code> 才算收到。
+<div class="note">
+1. 除 <code>sign</code>、<code>sign_type</code> 外的参数按参数名 ASCII 升序排序；<br>
+2. 拼成 <code>k=v&k=v</code>（值不 URL 编码、空值不参与）；<br>
+3. 末尾直接接上商户密钥，做 32 位小写 MD5，作为 <code>sign</code>；<br>
+4. <code>sign_type=MD5</code>。异步通知用同一套规则验签，商户回 <code>success</code> 才算收到。
 </div>
 <div class="hint">通知参数：trade_no / out_trade_no / type / name / money / trade_status=TRADE_SUCCESS / sign / sign_type；同步返回会跳回 return_url 并带上商户订单号。</div>`,
 		table([]string{"项目", "值"}, [][]string{
-			{"商户号 PID", `<code>` + esc(m.PID) + `</code>`},
-			{"商户密钥 KEY", `<code>` + esc(m.Key) + `</code>`},
+			{"支付网关", copyValue(site)}, {"商户号 PID", copyValue(m.PID)},
+			{"商户密钥 KEY", secretValue(m.Key)},
 			{"手续费率", esc(m.effectiveRate(s.store.settings().GlobalFeeRate)) + " %"},
 		}),
 		table([]string{"用途", "地址"}, [][]string{
-			{"页面收银台", `<code>` + esc(site) + `/submit.php</code>`},
-			{"API 下单", `<code>` + esc(site) + `/mapi.php</code>`},
-			{"订单查询", `<code>` + esc(site) + `/api.php?act=order</code>`},
-			{"商户余额", `<code>` + esc(site) + `/api.php?act=query</code>`},
+			{"页面收银台", copyValue(site + "/submit.php")},
+			{"API 下单", copyValue(site + "/mapi.php")},
+			{"订单查询", copyValue(site + "/api.php?act=order")},
+			{"商户余额", copyValue(site + "/api.php?act=query")},
 		}))
 	merchantPage(w, "接入信息", body)
 }
@@ -288,13 +283,8 @@ func (s *server) merchantSettings(w http.ResponseWriter, r *http.Request, m merc
 	msg := ""
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
-		fresh, err := s.store.merchant(m.PID)
+		fresh, err := s.store.updateRemarks(m, r.PostForm.Get("remark_required") != "", normalizeRemarkTemplate(r.PostForm.Get("remark_template")))
 		if err != nil {
-			fresh = m
-		}
-		fresh.RemarkRequired = r.PostForm.Get("remark_required") != ""
-		fresh.RemarkTemplate = normalizeRemarkTemplate(r.PostForm.Get("remark_template"))
-		if err := s.store.saveMerchant(fresh); err != nil {
 			msg = `<div class="badbox">保存失败：` + esc(err.Error()) + `</div>`
 		} else {
 			m = fresh
@@ -312,30 +302,25 @@ func (s *server) merchantSettings(w http.ResponseWriter, r *http.Request, m merc
 	sample := order{OutTradeNo: "SAMPLE202701020001", TradeNo: "E2027010200012345", Money: 10000, PayAmount: 10600}
 	days := s.store.settings().settleDays()
 	body := fmt.Sprintf(`<h1>账户设置</h1>
-<div class="sub">这里只管付款备注；费率、承担方式、商户状态由平台后台设置</div>%s
+<p class="sub">修改对之后创建的订单生效。</p>%s
 <form method="post" class="formcard">
-<label style="display:flex;gap:8px;align-items:center;cursor:pointer">
-<input type="checkbox" name="remark_required" value="1" style="width:auto;min-width:0;margin:0"%s> 开启订单备注确认</label>
-<div class="sub" style="margin:4px 0 10px">开启后，收银台会要求买家把下面这行字原样填进爱发电订单备注；到账时核对备注里是否含订单号或这行字。</div>
-备注内容模板 <input name="remark_template" value="%s" size="46" placeholder="留空用默认"><br>
-<div class="sub" style="margin:0 0 10px">变量：{out_trade_no} 商户订单号、{trade_no} 平台单号、{money} 订单金额、{pay_amount} 实付金额、{shop} 商户名；最多 200 字。</div>
-<button class="btn compact" type="submit">保存</button></form>
-<h2>效果预览</h2>
-<div class="note">买家在收银台会看到：<br><span class="code">%s</span></div>
-<div class="note">当前结算标记：D+%d（入账后第 %d 天零点记为已结算），由平台在「全局设置」里调整；提现功能已停用，这只是账单标记。</div>`,
+<label><input type="checkbox" name="remark_required" value="1"%s> 核对付款备注</label>
+<p class="hint">开启后，买家需将收银台提供的文字粘贴至爱发电订单备注中。</p>
+<label>备注模板<input name="remark_template" value="%s" maxlength="200" placeholder="留空使用默认模板"></label>
+<p class="hint">可用变量：{out_trade_no} 商户订单号、{trade_no} 平台单号、{money} 订单金额、{pay_amount} 实付金额、{shop} 商户名。</p>
+<button class="btn" type="submit">保存设置</button></form>
+<h2>当前备注示例</h2>
+<div class="note"><span class="code">%s</span></div>
+<h2>结算周期</h2><p class="hint">D+%d，入账后第 %d 天零点标记为已结算。费率和周期由平台设置。</p>`,
 		msg, checked, esc(m.RemarkTemplate), esc(remarkText(m.RemarkTemplate, sample, shop)), days, days)
 	merchantPage(w, "账户设置", body)
 }
 
-// indexPage 给根路径一个明确入口，免得只有 /admin/ 一个后台看着像少了东西。
 func indexPage(w http.ResponseWriter) {
-	page(w, "易支付 · 爱发电收款", `<div class="payhead"><div class="payicon">◈</div>
-<h1>支付服务</h1><div class="sub">易支付协议兼容 · 爱发电收款透传</div></div>
-<div class="entry-grid">
-<a class="entry" href="/merchant/login"><span class="entry-ico">▤</span><b>商户中心</b>
-<span>查订单 · 看账单 · 备注设置 · 接入信息</span><em>PID + 商户密钥 →</em></a>
-<a class="entry" href="/admin/login"><span class="entry-ico">⚙</span><b>平台管理后台</b>
-<span>管理商户 · 订单 · 账单 · 全局设置</span><em>后台密码 →</em></a>
-</div>
-<div class="hint">商户程序对接时，「易支付接口地址」填本服务的站点根地址（不带 /submit.php）。</div>`)
+	portalPage(w, "收款工作台", `<h1>收款工作台</h1>
+<p class="sub">请选择登录身份</p>
+<div class="entries">
+<a href="/merchant/login">`+icon("merchants")+`<span><strong>商户中心</strong><small>查询订单、核对账单与接入信息</small></span>`+icon("arrow")+`</a>
+<a href="/admin/login">`+icon("admin")+`<span><strong>管理后台</strong><small>管理商户、处理订单与配置收款</small></span>`+icon("arrow")+`</a>
+</div>`)
 }
